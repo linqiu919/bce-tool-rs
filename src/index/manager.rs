@@ -49,6 +49,53 @@ pub const MAX_PROJECT_BYTES: u64 = 250 * 1024 * 1024;
 /// add latency to the search that triggered the round.
 const MISSING_PROBE_MIN_BLOBS: usize = 16;
 
+/// Directory names skipped wholesale (exact match, case-insensitive).
+/// Kept in sync with the server's `toolDirSkip`: the server never chunks or
+/// retrieves these, so uploading them only burns quota.
+const SKIP_DIR_NAMES: &[&str] = &[
+    ".claude",
+    ".cursor",
+    ".windsurf",
+    ".trae",
+    ".roo",
+    ".idea",
+    ".vscode",
+    ".vs",
+    ".fleet",
+    ".zed",
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "__pycache__",
+    "site-packages",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".tox",
+];
+
+/// Whether a directory below the project root must be skipped without
+/// descending into it. Runs before `.gitignore` / `.bceignore`, so negation
+/// rules such as `!.claude/` cannot re-include it.
+fn is_skipped_dir(path: &Path, project_root: &Path) -> bool {
+    // The workspace root's own .git does not count
+    if path == project_root {
+        return false;
+    }
+    // Nested worktree or sub-clone (.git as file or directory): covers
+    // .claude/worktrees/*, .worktrees/*, hand-made worktrees and sub-clones
+    if path.join(".git").exists() {
+        return true;
+    }
+    // Python virtualenv under any name (.venv-fetch, env, ...)
+    if path.join("pyvenv.cfg").is_file() {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| SKIP_DIR_NAMES.iter().any(|d| name.eq_ignore_ascii_case(d)))
+}
+
 /// AI-facing notice returned when the project's indexable content exceeds
 /// `MAX_PROJECT_BYTES`, so the model understands why the tool is unavailable
 /// and can explain it to the user instead of retrying blindly.
@@ -342,6 +389,10 @@ impl IndexManager {
                 return true;
             }
         };
+
+        if is_dir && is_skipped_dir(path, &self.project_root) {
+            return true;
+        }
 
         let path_str = normalize_relative_path(&relative_path.to_string_lossy());
 
@@ -1936,6 +1987,10 @@ fn should_exclude_standalone(
             return true;
         }
     };
+
+    if is_dir && is_skipped_dir(path, project_root) {
+        return true;
+    }
 
     let path_str = normalize_relative_path(&relative_path.to_string_lossy());
 
