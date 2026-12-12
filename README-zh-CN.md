@@ -1,200 +1,132 @@
+<div align="center">
+
+<img src=".github/assets/bce-tool-logo.svg" alt="bce-tool" width="128" />
+
 # bce-tool
 
-[English](README.md) | 简体中文
+**面向 Better Context Engine 的高性能实时 MCP 与 CLI 客户端。**
 
-一个高性能的 MCP（模型上下文协议）服务器，用于代码库索引、语义搜索和提示词增强，使用 Rust 编写。
+使用 Rust 编写的代码库索引、语义检索与提示词增强客户端：原生文件实时监听、增量 checkpoint 同步，让 AI 编程助手零扫盘获取最新代码上下文。
 
-## 概述
+[![Rust](https://img.shields.io/badge/rust-1.90%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#概览) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#许可证与致谢) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
 
-bce-tool 是一个 Rust 实现的代码库上下文引擎，使 AI 助手能够使用自然语言查询来搜索和理解代码库。它提供：
+[English](README.md) · 简体中文
 
-- **实时代码库索引** - 自动索引项目文件并保持索引更新
-- **语义搜索** - 使用自然语言描述查找相关代码
-- **提示词增强** - 结合代码库上下文增强用户提示词，使请求更清晰、更可操作
-- **多语言支持** - 支持 50+ 种编程语言和文件类型
-- **增量更新** - 使用 mtime 缓存跳过未更改的文件，仅上传新增/修改的内容
-- **并行处理** - 多线程文件扫描和处理，加快索引速度
-- **智能排除** - 遵循 `.gitignore`、`.bceignore` 和常见的忽略模式
+<sub>遇到问题或有建议？点击 <a href="https://t.me/+b4fj3lJZBuEyZjQ9">Telegram</a> 图标加入群组反馈。</sub>
+
+<sub>友链 · <a href="https://linux.do">🐧 LinuxDO</a></sub>
+
+[特性](#特性) · [工作原理](#工作原理) · [快速开始](#快速开始) · [MCP 集成](#mcp-集成) · [可用工具](#可用工具) · [CLI 与配置](#cli-与配置) · [排除规则与限制](#排除规则与限制) · [架构](#架构)
+
+</div>
+
+---
+
+`bce-tool` 是 [Better Context Engine](https://github.com/linqiu919/better-context-engine)（及兼容 ACE 协议服务端）的配套 Rust 客户端，同时提供常驻 MCP 服务器与一次性 CLI 模式。它会在后台实时监听活跃工作区的文件变动，仅增量上传差异内容并自动推进服务端快照，大幅降低检索延迟。
+
+> [!NOTE]
+> 默认情况下，索引、检索与提示词增强要求目标目录位于 Git 仓库内（可通过 `--allow-non-git` 放开），并对可索引文件施加 **250 MB** 体积上限，以防止误上传个人目录（如 Downloads）或超大生成数据。
 
 ## 特性
 
-- **MCP 协议支持** - 完整的 JSON-RPC 2.0 实现，基于 stdio 传输
-- **自适应上传策略** - AIMD（加性增加，乘性减少）算法根据运行时指标动态调整并发度和超时时间
-- **多编码支持** - 处理 UTF-8、GBK、GB18030 和 Windows-1252 编码的文件
-- **并发上传** - 滑动窗口并行批量上传，加快大型项目的索引速度
-- **Mtime 缓存** - 跟踪文件修改时间，避免重复处理未更改的文件
-- **健壮的错误处理** - 指数退避重试逻辑和速率限制支持
+**实时索引与同步**
 
-## 安装
+- **后台文件监听** – MCP 常驻模式下按项目懒启动原生 OS 文件监听（`notify`：macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW，最多保活 16 个热项目按 LRU 淘汰），支持 500 ms 尾防抖 / 2 s 上限与 `fs::metadata` 验真。
+- **自动推进快照** – 后台完成增量上传后自动调用 `POST /checkpoint-blobs` 推进服务端快照，让下一次检索、提示词增强与控制台实时同步（遇不支持该端点的旧服务端 `404`/`405` 自动静默降级）。
+- **探缺上传与内容去重** – 大批量改动先分批请求 `POST /blobs/missing`（每批 20,000）仅传差异；`mtime` 漂移（如 `git checkout`、`touch`）但内容 Hash 未变时直接跳过重传。
+- **自适应并发上传** – Rayon 多线程扫描处理，配合 AIMD 滑动窗口动态调节并发度与超时。
 
-### 快速开始（推荐）
+**增量检索与自动自愈**
 
-使用 npx 是安装和运行 bce-tool 最简单的方式：
+- **增量 Checkpoint 协议** – 在 `.bce-tool/checkpoint.bin`（按 `--base-url` 隔离）持久化服务端已确认的快照，检索时仅发 `(checkpoint_id, added_blobs, deleted_blobs)` 差量而非全量清单。
+- **故障自愈** – 遇 `410 Gone` 自动清空缓存回退全量；服务端返回 `retrieval_status.missing_blobs > 0` 时自动探缺补传并重搜，告别手工删 `.bce-tool/index.bin`；上传失败的文件绝不写入本地缓存。
 
-```bash
-npx bce-tool --base-url <API_URL> --token <AUTH_TOKEN>
+**Git 感知与安全过滤**
+
+- **分支与 Worktree 识别** – 直接解析 `.git`（无需调用 `git` 命令）上报分支与 worktree 信息，linked worktree 自动归属主仓库名并独立归档。
+- **层级忽略与前置跳过** – 支持根目录及任意子目录的 `.gitignore` / `.bceignore` 规则与编辑热更新；在忽略规则之前整目录跳过嵌套 `.git` 仓库、Python 虚拟环境（`pyvenv.cfg`）及常见 IDE / AI 工具与缓存目录。
+- **敏感文件保护与多编码** – 默认排除私钥与证书文件（`*.pem`、`*.key`、`id_rsa`、`id_ed25519` 等）；自动识别 UTF-8、GBK、GB18030、Windows-1252 编码。
+
+**多形态接入**
+
+- **完整 MCP 协议** – 基于 stdio 的 JSON-RPC 2.0，握手版本协商至 `2025-11-25`，自动检测行分隔 JSON 与 LSP `Content-Length` 帧格式。
+- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill）、`--enhance-prompt` 与 `--index-only`。
+- **多端点提示词增强** – 支持 BCE / Augment、Claude、OpenAI、Gemini、Codex，内置中英双语本地 Web UI（加 `--no-webbrowser-enhance-prompt` 可纯终端直出）。
+
+## 概览
+
+| 项目 | 说明 |
+| :--- | :--- |
+| 技术栈 | Rust（Tokio、Rayon、rustls、notify） |
+| npm 包 | [`bce-tool`](https://www.npmjs.com/package/bce-tool)（`npx` 自动拉取对应平台预编译二进制） |
+| 支持平台 | macOS Universal（x64 / arm64）、Linux（x64 / arm64 musl）、Windows（x64 / arm64） |
+| 配套服务端 | [Better Context Engine](https://github.com/linqiu919/better-context-engine) 或任意 ACE 兼容服务端 |
+| MCP 协议 | 握手协商最高 `2025-11-25`（`auto` / `lsp` / `line` 帧格式） |
+| 本地缓存 | `.bce-tool/index.bin`（mtime + 分块哈希）与 `.bce-tool/checkpoint.bin`（服务端快照状态） |
+
+## 工作原理
+
+```mermaid
+sequenceDiagram
+  participant E as 编辑器 / AI 修改文件
+  participant W as bce-tool（MCP 常驻会话）
+  participant S as BCE 服务端
+  Note over W,S: 首次检索建立热会话并懒启动 OS 文件监听
+  E->>W: 保存 / 删除文件
+  W->>W: 500ms 防抖 + stat 验真 + 同 Hash 去重
+  W->>S: POST /batch-upload（仅传差异分块）
+  S-->>S: AST 分块 + 词法倒排 + 后台向量嵌入
+  W->>S: POST /checkpoint-blobs（增量推进）
+  S-->>W: 返回新 checkpoint_id（持久化至 checkpoint.bin）
+  Note over W,S: 后续调用 search_context
+  W->>S: POST /agents/codebase-retrieval（checkpoint_id + 空差量）
+  S-->>W: 返回精选代码上下文
 ```
 
-这会自动下载适合你平台的二进制文件并运行。
+1. **首次检索**：按层级忽略规则扫描工作区，批量改动先探 `/blobs/missing`，再以 AIMD 上传差异分块，记录服务端返回的 `checkpoint_id` 并懒启动文件监听。
+2. **后台实时同步**：文件保存或删除经 500 ms 尾防抖（连续写入最长 2 s）合并，统一 `fs::metadata` 验真、按内容 Hash 去重，在后台完成增量上传并调用 `POST /checkpoint-blobs` 推进快照。
+3. **热检索零扫盘**：后续 `search_context` 仅短 flush 尚未到期的极小脏队列（无改动时 0 ms），直接以最新 `checkpoint_id` 与空差量发检索，命中服务端 O(1) 归档快路径。
+4. **旧服务端兼容**：连向不含 `/checkpoint-blobs`、`/blobs/missing` 或新扩展字段的旧服务端时，自动平滑降级，零配置报错。
 
-**支持的平台：**
-- Windows (x64)
-- macOS (x64, ARM64)
-- Linux (x64, ARM64)
+> [!TIP]
+> 排查接入或同步行为时，可设置 `BCE_HTTP_LOG=1`，客户端会将完整 HTTP 请求与响应日志写入 `.bce-tool/` 目录。
+
+## 快速开始
+
+### 通过 `npx` 运行（推荐）
+
+```bash
+# 以 MCP stdio 服务器模式运行
+npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_token
+
+# 一次性代码检索模式（无常驻进程，适合脚本与 Agent Skill）
+npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_token \
+  --search "用户认证逻辑在哪里实现？"
+```
 
 ### 从源码构建
 
+需要 **Rust 1.90+** 工具链：
+
 ```bash
-# 克隆仓库
 git clone https://github.com/linqiu919/bce-tool-rs.git
-cd bce-tool
-
-# 构建发布版本
+cd bce-tool-rs
 cargo build --release
-
-# 二进制文件位于 target/release/bce-tool
-```
-
-### 环境要求
-
-- Rust 1.70 或更高版本
-- 索引服务的 API 端点
-- 认证令牌
-
-## 使用方法
-
-### 命令行
-
-```bash
-bce-tool --base-url <API_URL> --token <AUTH_TOKEN>
-```
-
-### 参数
-
-| 参数 | 描述 |
-|------|------|
-| `--base-url` | 索引服务的 API 基础 URL（使用第三方端点的 `--enhance-prompt` 模式时可选） |
-| `--token` | API 访问的认证令牌（使用第三方端点的 `--enhance-prompt` 模式时可选） |
-| `--transport` | 传输帧格式：`auto`（默认）、`lsp`、`line` |
-| `--upload-timeout` | 覆盖上传超时时间（秒），禁用自适应超时 |
-| `--upload-concurrency` | 覆盖上传并发度，禁用自适应并发 |
-| `--no-adaptive` | 禁用自适应策略，使用静态启发式值 |
-| `--no-webbrowser-enhance-prompt` | 禁用 enhance_prompt 的浏览器交互，直接返回 API 结果 |
-| `--force-xdg-open` | 在 WSL 环境中强制使用 xdg-open 代替 explorer.exe |
-| `--allow-non-git` | 允许索引不在 Git 仓库内的目录。默认情况下索引/检索/增强会拒绝非 Git 目录，以避免误索引个人文件夹（如下载目录） |
-| `--webui-addr` | enhance_prompt Web UI 服务器的绑定地址和端口（如 `127.0.0.1:8754`、`0.0.0.0:3456`）。未指定时自动在 127.0.0.1 上选择可用端口。**警告：** 绑定到非回环地址会将无认证的 Web UI 暴露到网络中 |
-| `--index-only` | 仅索引当前目录并退出（不启动 MCP 服务器） |
-| `--search <query>` | 一次性检索模式：索引当前目录，执行代码库检索，把结果输出到 stdout 后退出（不启动 MCP 服务器）。适用于脚本和 Agent Skill 调用 |
-| `--enhance-prompt` | 增强提示词并输出到标准输出，然后退出 |
-| `--max-lines-per-blob` | 每个 blob 块的最大行数（默认：800） |
-| `--retrieval-timeout` | 搜索检索超时时间（秒，默认：180） |
-
-### 环境变量
-
-| 变量 | 描述 |
-|------|------|
-| `RUST_LOG` | 设置日志级别（如 `info`、`debug`、`warn`） |
-| `PROMPT_ENHANCER` | 控制 `enhance_prompt` 工具的暴露：设置为 `disabled`、`false`、`0` 或 `off` 可隐藏并禁用该工具 |
-| `PROMPT_ENHANCER_ENDPOINT` | 端点选择：`new`（默认）、`old`、`claude`、`openai`、`gemini` 或 `codex`（同时支持 `BCE_ENHANCER_ENDPOINT` 作为向后兼容） |
-| `PROMPT_ENHANCER_BASE_URL` | 第三方 API 的基础 URL（`claude`/`openai`/`gemini`/`codex` 必需） |
-| `PROMPT_ENHANCER_TOKEN` | 第三方 API 的密钥（`claude`/`openai`/`gemini`/`codex` 必需） |
-| `PROMPT_ENHANCER_MODEL` | 第三方 API 的模型名称覆盖（可选） |
-| `PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT` | 设为 `1`、`true`、`yes` 或 `on` 时，在第三方提示词增强前先执行一次 `search_context`，将检索结果注入增强输入 |
-
-### 示例
-
-```bash
-# 使用 debug 日志运行
-RUST_LOG=debug bce-tool --base-url https://api.example.com --token your-token-here
-```
-
-### 传输帧格式
-
-默认情况下，服务器自动检测行分隔 JSON 与 LSP `Content-Length` 帧格式。
-如果客户端需要特定模式，可以强制指定：
-
-```bash
-bce-tool --base-url https://api.example.com --token your-token-here --transport lsp
+# 产物路径：target/release/bce-tool
 ```
 
 ## MCP 集成
 
-### Codex CLI 配置
-
-添加到 Codex 配置文件（通常是 `~/.codex/config.toml`）：
-
-```toml
-[mcp_servers.bce-tool]
-command = "npx"
-args = ["bce-tool", "--base-url", "https://api.example.com", "--token", "your-token-here", "--transport", "lsp"]
-env = { RUST_LOG = "info" }
-startup_timeout_ms = 60000
-```
-
-### Claude Desktop 配置
-
-添加到 Claude Desktop 配置文件：
-
-**macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-**Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "bce-tool": {
-      "command": "npx",
-      "args": [
-        "bce-tool",
-        "--base-url", "https://api.example.com",
-        "--token", "your-token-here"
-      ]
-    }
-  }
-}
-```
-
-### OpenCode
-
-对于 OpenCode 或类似的 agent 型客户端，通常最顺滑的配置是关闭浏览器审阅步骤，让增强后的提示词直接返回给 agent：
-
-```json
-{
-  "mcpServers": {
-    "bce-tool": {
-      "command": "npx",
-      "args": [
-        "bce-tool",
-        "--base-url", "https://api.example.com",
-        "--token", "your-token-here",
-        "--no-webbrowser-enhance-prompt"
-      ]
-    }
-  }
-}
-```
-
-如果你的 MCP 客户端明确要求 LSP 帧格式，也可以额外加上 `--transport lsp`；否则很多客户端直接使用默认的 `auto` 模式即可。
-
-推荐在 OpenCode 中这样使用：
-
-1. 仅在你明确需要“改写/增强提示词”时，让 agent 调用 `enhance_prompt`。
-2. 让工具直接返回增强后的结果。
-3. 再让 agent 把这段结果作为下一条实现请求继续执行。
-
-如果你更喜欢在浏览器里手动审阅，就不要传 `--no-webbrowser-enhance-prompt`，并在期待 MCP 调用结束之前先完成 Web UI 中的确认步骤。
-
 ### Claude Code
 
-运行以下命令：
-
 ```bash
-claude mcp add-json bce-tool --scope user '{"type":"stdio","command":"npx","args":["bce-tool","--base-url","https://api.example.com/","--token","your-token-here"],"env":{}}'
+claude mcp add-json bce-tool --scope user \
+  '{"type":"stdio","command":"npx","args":["-y","bce-tool","--base-url","https://api.example.com","--token","your-token-here"],"env":{}}'
 ```
 
-修改 `~/.claude/settings.json` 添加工具权限：
+可选在 `~/.claude/settings.json` 中放行工具权限：
 
 ```json
-$ cat settings.local.json
 {
   "permissions": {
     "allow": [
@@ -205,312 +137,202 @@ $ cat settings.local.json
 }
 ```
 
-### 可用工具
+### Codex CLI
 
-#### `search_context`
+添加到 `~/.codex/config.toml`：
 
-使用自然语言查询搜索代码库。
+```toml
+[mcp_servers.bce-tool]
+command = "npx"
+args = ["-y", "bce-tool", "--base-url", "https://api.example.com", "--token", "your-token-here", "--transport", "lsp"]
+env = { RUST_LOG = "info" }
+startup_timeout_ms = 60000
+```
 
-**参数：**
+### Claude Desktop / Cursor / 通用 MCP 客户端
 
-| 参数 | 类型 | 必需 | 描述 |
-|------|------|------|------|
-| `project_root_path` | string | 是 | 项目根目录的绝对路径 |
-| `query` | string | 是 | 你要查找的代码的自然语言描述 |
+```json
+{
+  "mcpServers": {
+    "bce-tool": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "bce-tool",
+        "--base-url", "https://api.example.com",
+        "--token", "your-token-here"
+      ]
+    }
+  }
+}
+```
 
-**查询示例：**
+### OpenCode（纯终端无浏览器模式）
 
-- "处理用户认证的函数在哪里？"
-- "登录功能有哪些测试？"
-- "数据库是如何连接到应用程序的？"
-- "找到消息队列消费者的初始化流程"
+加上 `--no-webbrowser-enhance-prompt`，让 `enhance_prompt` 直接把增强后的提示词交回 Agent，无需弹浏览器确认：
 
-#### `enhance_prompt`
+```json
+{
+  "mcpServers": {
+    "bce-tool": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "bce-tool",
+        "--base-url", "https://api.example.com",
+        "--token", "your-token-here",
+        "--no-webbrowser-enhance-prompt"
+      ]
+    }
+  }
+}
+```
 
-通过结合代码库上下文和对话历史来增强用户提示词，生成更清晰、更具体、更可操作的提示词。
+## 可用工具
 
-**默认行为说明：**
+### `search_context`
 
-- MCP 工具会先调用 prompt-enhancer API。
-- 随后会启动一个本地 Web UI，等待用户审阅、编辑并点击 **Send**。
-- 在等待确认期间，MCP 客户端看起来像是“卡在 send 之后不动了”，这是预期行为：工具正在等待浏览器中的确认步骤完成。
+使用自然语言描述进行跨语言代码语义检索。
 
-**如果你希望完全在终端内 / 不弹浏览器：**
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `query` | `string` | 是 | 要查找的功能、流程或逻辑的自然语言描述 |
 
-- 启动 bce-tool 时加上 `--no-webbrowser-enhance-prompt`。
-- 在这个模式下，`enhance_prompt` 会直接把 API 返回结果交回 MCP 客户端，不会打开浏览器。
-- 对 OpenCode 这类希望增强结果直接回流到对话里的 agent 工具来说，这通常是更顺滑的用法。
+### `enhance_prompt`
 
-**参数：**
+结合代码库上下文与近期对话历史增强用户提示词。默认启动本地双语 Web UI 供审阅后发送；加 `--no-webbrowser-enhance-prompt` 可直接返回文本结果。
 
-| 参数 | 类型 | 必需 | 描述 |
-|------|------|------|------|
-| `prompt` | string | 是 | 要增强的原始提示词 |
-| `conversation_history` | string | 是 | 最近的对话历史（5-10 轮），格式：`User: xxx\nAssistant: yyy` |
-| `project_root_path` | string | 否 | 项目根目录的绝对路径（可选，默认为当前工作目录） |
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `prompt` | `string` | 是 | 原始提示词 |
+| `conversation_history` | `string` | 是 | 近期对话历史（`User: ...\nAssistant: ...`） |
+| `project_root_path` | `string` | 否 | 项目根目录绝对路径（默认当前工作目录） |
 
-**特性：**
+<details>
+<summary><b>提示词增强多后端与第三方模型配置示例</b></summary>
 
-- 自动语言检测（中文输入 → 中文输出，英文输入 → 英文输出）
-- 使用已索引文件的代码库上下文
-- 考虑对话历史以更好地理解上下文
+通过 `PROMPT_ENHANCER_ENDPOINT` 切换后端（同时兼容 `BCE_ENHANCER_ENDPOINT` 回退）：
 
-**API 端点：**
-
-该工具支持多个后端端点，通过 `PROMPT_ENHANCER_ENDPOINT` 环境变量控制（同时支持 `BCE_ENHANCER_ENDPOINT` 作为向后兼容）：
-
-| 端点 | 描述 | 配置方式 |
-|------|------|----------|
-| `new`（默认） | Augment `/prompt-enhancer` 端点 | 使用 `--base-url` 和 `--token` CLI 参数 |
-| `old` | Augment `/chat-stream` 端点（流式） | 使用 `--base-url` 和 `--token` CLI 参数 |
-| `claude` | Claude API (Anthropic `/v1/messages`) | 使用 `PROMPT_ENHANCER_*` 环境变量 |
-| `openai` | OpenAI Chat API (ChatGPT `/v1/chat/completions`) | 使用 `PROMPT_ENHANCER_*` 环境变量 |
-| `gemini` | Gemini API (Google `/v1beta/models/<model>:streamGenerateContent`) | 使用 `PROMPT_ENHANCER_*` 环境变量 |
-| `codex` | Codex API (OpenAI Responses API `/v1/responses`) | 使用 `PROMPT_ENHANCER_*` 环境变量 |
-
-**第三方 API 默认模型：**
-
-| 提供商 | 默认模型 |
-|--------|----------|
-| Claude | `claude-sonnet-5` |
-| OpenAI | `gpt-5.6-luna` |
-| Gemini | `gemini-3.7-flash` |
-| Codex | `gpt-5.6-luna` |
-
-**使用 Claude API 的示例：**
+| 端点 | 说明 | 默认模型 / 鉴权 |
+| :--- | :--- | :--- |
+| `new`（默认） | BCE / Augment `/prompt-enhancer` | 复用 `--base-url` 与 `--token` |
+| `old` | 旧版 `/chat-stream` 流式端点 | 复用 `--base-url` 与 `--token` |
+| `claude` | Anthropic `/v1/messages` | `claude-sonnet-5`（`PROMPT_ENHANCER_*`） |
+| `openai` | OpenAI `/v1/chat/completions` | `gpt-5.6-luna`（`PROMPT_ENHANCER_*`） |
+| `gemini` | Google `/v1beta/models/<model>:streamGenerateContent` | `gemini-3.7-flash`（`PROMPT_ENHANCER_*`） |
+| `codex` | OpenAI Responses API `/v1/responses` | `gpt-5.6-luna`（`PROMPT_ENHANCER_*`） |
 
 ```bash
-# MCP 服务器模式下，--base-url 和 --token 仍然是必需的
-export PROMPT_ENHANCER_ENDPOINT=claude
-export PROMPT_ENHANCER_BASE_URL=https://api.anthropic.com
-export PROMPT_ENHANCER_TOKEN=your-anthropic-api-key
-bce-tool --base-url https://api.example.com --token your-token
-
-# 使用第三方端点的 --enhance-prompt 模式下，--base-url 和 --token 是可选的
+# 单次使用第三方端点（以 Claude 为例）
 export PROMPT_ENHANCER_ENDPOINT=claude
 export PROMPT_ENHANCER_BASE_URL=https://api.anthropic.com
 export PROMPT_ENHANCER_TOKEN=your-anthropic-api-key
 bce-tool --enhance-prompt "添加用户认证功能"
 
-# 如果还想在第三方增强前注入 search_context，
-# 需要同时提供 BCE 检索用的 --base-url 和 --token
+# 在第三方增强前注入 BCE search_context 检索上下文
 export PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT=1
-bce-tool \
-  --base-url https://api.example.com \
-  --token your-bce-token \
+bce-tool --base-url https://api.example.com --token your-bce-token \
   --enhance-prompt "添加用户认证功能"
 ```
 
-**使用 Codex API 的示例：**
+</details>
 
-```bash
-# Codex 使用 OpenAI Responses API (/v1/responses)
-export PROMPT_ENHANCER_ENDPOINT=codex
-export PROMPT_ENHANCER_BASE_URL=https://api.openai.com
-export PROMPT_ENHANCER_TOKEN=your-openai-api-key
-# 可选: export PROMPT_ENHANCER_MODEL=codex-mini
-bce-tool --enhance-prompt "重构认证逻辑"
-```
+## CLI 与配置
 
-**第三方增强结合 `search_context` 的说明：**
+### 命令行参数
 
-- 仅对 `claude` / `openai` / `gemini` / `codex` 生效
-- 需要设置 `PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT=1`
-- 在 MCP 服务模式下，本来就需要 `--base-url` 和 `--token`
-- 在 `--enhance-prompt` 单次模式下，如果启用了这个开关，也必须额外提供 `--base-url` 和 `--token`
-- 若显式启用但检索失败，工具会返回真实错误，不会静默退回普通增强
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--base-url` | — | 服务端 API 地址（显式 `http://` 原样保留，省略协议时自动补 `https://`）；第三方 `--enhance-prompt` 单次模式可选 |
+| `--token` | — | 认证令牌（`bce_...`）；第三方 `--enhance-prompt` 单次模式可选 |
+| `--transport` | `auto` | MCP 帧格式：`auto`、`lsp`、`line` |
+| `--search <query>` | — | 一次性检索模式：索引当前目录，输出结果到 stdout 后退出 |
+| `--index-only` | `false` | 仅索引当前目录并退出（不启 MCP 服务） |
+| `--enhance-prompt <text>` | — | 一次性增强提示词输出到 stdout 后退出 |
+| `--allow-non-git` | `false` | 允许对非 Git 仓库目录执行索引/检索/增强 |
+| `--max-lines-per-blob` | `800` | 单个 blob 分块最大行数 |
+| `--retrieval-timeout` | `60` | 检索请求超时时间（秒） |
+| `--upload-timeout` | 自适应 | 固定上传超时（秒），禁用自适应超时 |
+| `--upload-concurrency` | 自适应 | 固定上传并发度，禁用自适应并发 |
+| `--no-adaptive` | `false` | 关闭 AIMD 自适应策略，改用静态规模启发式参数 |
+| `--no-webbrowser-enhance-prompt` | `false` | 关闭提示增强本地浏览器审阅界面，直接返回结果 |
+| `--webui-addr` | `127.0.0.1:0` | 自定义提示增强 Web UI 监听地址（注意：绑定非回环地址会对外暴露无鉴权页面） |
+| `--force-xdg-open` | `false` | WSL 环境下强制使用 `xdg-open` 打开浏览器 |
 
-## 支持的文件类型
+### 环境变量
 
-### 编程语言
+| 变量 | 说明 |
+| :--- | :--- |
+| `RUST_LOG` | 输出到 stderr 的日志级别（如 `info`、`debug`、`warn`） |
+| `BCE_HTTP_LOG` | 设为 `1` 或 `true` 时，将 HTTP 请求/响应日志写入 `.bce-tool/` |
+| `PROMPT_ENHANCER` | 设为 `disabled`、`false`、`0` 或 `off` 时隐藏并禁用 `enhance_prompt` 工具 |
+| `PROMPT_ENHANCER_ENDPOINT` | 增强端点：`new`（默认）、`old`、`claude`、`openai`、`gemini`、`codex`（兼容 `BCE_ENHANCER_ENDPOINT`） |
+| `PROMPT_ENHANCER_BASE_URL` | 第三方提示增强 API 地址 |
+| `PROMPT_ENHANCER_TOKEN` | 第三方提示增强 API 密钥 |
+| `PROMPT_ENHANCER_MODEL` | 可选覆盖第三方增强模型名称 |
+| `PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT` | 设为 `1` / `true` / `yes` / `on` 时，在第三方增强前注入 `search_context` 结果 |
 
-`.py`、`.js`、`.ts`、`.jsx`、`.tsx`、`.java`、`.go`、`.rs`、`.cpp`、`.c`、`.h`、`.cs`、`.rb`、`.php`、`.swift`、`.kt`、`.scala`、`.lua`、`.dart`、`.r`、`.jl`、`.ex`、`.hs`、`.zig` 等。
+<details>
+<summary><b>AIMD 自适应上传策略与规模参数</b></summary>
 
-### 配置和数据
+上传模块基于 EWMA 延迟（`α = 0.2`）与 20 次滑动成功率窗口，在并发 `1–8`、超时 `15s–180s` 范围内动态调参：
 
-`.json`、`.yaml`、`.yml`、`.toml`、`.xml`、`.ini`、`.conf`、`.md`、`.txt`
+1. **预热**：从并发 `1` 起步，首批稳定成功后跃升至规模目标并发。
+2. **加性增加**：成功率 `> 95%` 且延迟健康 → 并发 `+1`。
+3. **乘性减少**：成功率 `< 70%`、触发 `429` 限流或延迟劣化 → 并发减半、超时增加 `50%`。
 
-### Web 技术
+| 项目规模 | Blob 数 | 批大小 | 目标并发 | 目标超时 |
+| :--- | :--- | :---: | :---: | :---: |
+| 小型 | `< 100` | 10 | 1 | 30 s |
+| 中型 | `100–499` | 30 | 2 | 45 s |
+| 大型 | `500–1999` | 50 | 3 | 60 s |
+| 超大型 | `2000+` | 70 | 4 | 90 s |
 
-`.html`、`.css`、`.scss`、`.sass`、`.vue`、`.svelte`、`.astro`
+</details>
 
-### 特殊文件
+## 排除规则与限制
 
-`Makefile`、`Dockerfile`、`Jenkinsfile`、`.gitignore`、`.env.example`、`requirements.txt` 等。
-
-## 默认排除项
-
-以下模式默认被排除：
-
-- **依赖项**：`node_modules`、`vendor`、`.venv`、`venv`
-- **构建产物**：`target`、`dist`、`build`、`out`、`.next`
-- **版本控制**：`.git`、`.svn`、`.hg`
-- **缓存目录**：`__pycache__`、`.cache`、`.pytest_cache`
-- **二进制文件**：`*.exe`、`*.dll`、`*.so`、`*.pyc`
-- **媒体文件**：`*.png`、`*.jpg`、`*.mp4`、`*.pdf`
-- **锁文件**：`package-lock.json`、`yarn.lock`、`Cargo.lock`
-
-### 自定义排除项
-
-您可以在项目根目录创建 `.bceignore` 文件来自定义文件过滤规则，语法与 `.gitignore` 相同：
-
-```gitignore
-# 排除特定目录
-my-private-folder/
-temp-data/
-
-# 排除文件模式
-*.local
-*.secret
-```
-
-`.gitignore` 和 `.bceignore` 的规则会合并使用，冲突时 `.bceignore` 优先。
+- **层级忽略文件**：支持项目根目录及任意子目录的 `.gitignore` 和 `.bceignore`（子目录规则优先于父目录，同目录内 `.bceignore` 覆盖 `.gitignore`；修改忽略文件自动触发全量重扫）。
+- **整目录前置跳过**（无法被 `!` 规则反向包含）：嵌套 Git 仓库/worktree（含子 `.git`）、Python 虚拟环境（含 `pyvenv.cfg`）、IDE / AI 工具目录（`.claude`、`.cursor`、`.windsurf`、`.trae`、`.roo`、`.idea`、`.vscode`、`.vs`、`.fleet`、`.zed`）、VCS 目录（`.git`、`.svn`、`.hg`）、`node_modules`、`__pycache__`、`site-packages`、`.mypy_cache`、`.pytest_cache`、`.tox`。
+- **默认排除模式**：构建产物（`target`、`dist`、`build`、`.next` 等）、锁文件、二进制/媒体/字体/数据库、`.bce-tool`，以及**私钥与证书文件**（`*.pem`、`*.key`、`*.pfx`、`*.p12`、`*.jks`、`*.keystore`、`*.pkcs12`、`*.crt`、`*.cer`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`）。
+- **额度与边界**：可索引总大小上限 250 MB · 单文件上限 128 KB · 单次上传批次上限 1 MB · `/blobs/missing` 单批 20,000 · 单个 MCP 进程最多保活 16 个监听项目（LRU 淘汰）。
 
 ## 架构
 
-```
-bce-tool/
+```text
+bce-tool-rs/
 ├── src/
-│   ├── main.rs          # 入口点和 CLI
-│   ├── lib.rs           # 库导出
-│   ├── config.rs        # 配置和上传策略
-│   ├── enhancer/
-│   │   ├── mod.rs
-│   │   ├── prompt_enhancer.rs  # 提示词增强编排
-│   │   ├── server.rs           # Web UI HTTP 服务器
-│   │   └── templates.rs        # 增强提示词模板
+│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --index-only）
+│   ├── lib.rs                     # 库导出与 USER_AGENT
+│   ├── config.rs                  # 配置、文本扩展名、默认排除规则与规模策略
+│   ├── http_logger.rs             # 可选 HTTP 请求/响应日志（BCE_HTTP_LOG）
 │   ├── index/
 │   │   ├── mod.rs
-│   │   └── manager.rs   # 核心索引和搜索逻辑
+│   │   ├── manager.rs             # 扫描、层级忽略、分块、增量 checkpoint 与自愈
+│   │   └── watcher.rs             # 常驻 ProjectSessionManager 与 notify 后台实时同步
 │   ├── mcp/
 │   │   ├── mod.rs
-│   │   ├── server.rs    # MCP 服务器实现
-│   │   └── types.rs     # JSON-RPC 类型
-│   ├── service/
-│   │   ├── mod.rs       # 服务模块导出
-│   │   ├── common.rs    # 共享类型和工具
-│   │   ├── augment.rs   # Augment New/Old 端点
-│   │   ├── claude.rs    # Claude API (Anthropic)
-│   │   ├── openai.rs    # OpenAI API
-│   │   ├── gemini.rs    # Gemini API (Google)
-│   │   └── codex.rs     # Codex API (OpenAI Responses API)
-│   ├── strategy/
-│   │   ├── mod.rs
-│   │   ├── adaptive.rs  # AIMD 算法实现
-│   │   └── metrics.rs   # EWMA 和运行时指标
-│   ├── tools/
-│   │   ├── mod.rs
-│   │   └── search_context.rs  # 搜索工具实现
-│   └── utils/
-│       ├── mod.rs
-│       └── project_detector.rs  # 项目工具
-└── tests/               # 集成测试
-    ├── config_test.rs
-    ├── enhancer_server_test.rs
-    ├── index_test.rs
-    ├── mcp_test.rs
-    ├── prompt_enhancer_test.rs
-    ├── third_party_api_test.rs
-    ├── tools_test.rs
-    └── utils_test.rs
+│   │   ├── server.rs              # MCP stdio JSON-RPC 服务端与会话管理
+│   │   └── types.rs               # 协议类型与握手版本协商
+│   ├── enhancer/
+│   │   ├── prompt_enhancer.rs     # 多后端提示词增强与上下文注入
+│   │   ├── server.rs              # 本地双语 Web UI 服务器
+│   │   └── templates.rs           # 增强提示词模板
+│   ├── service/                   # Augment、Claude、OpenAI、Gemini、Codex 适配
+│   ├── strategy/                  # AIMD 自适应并发与 EWMA 指标
+│   ├── tools/                     # search_context 与 enhance_prompt MCP 工具
+│   └── utils/                     # Git 分支/worktree 识别与 WSL 路径规范化
+└── tests/                         # 集成测试（460+ 单元测试与集成测试）
 ```
 
-## 自适应上传策略
-
-该工具使用受 TCP 拥塞控制启发的 AIMD（加性增加，乘性减少）算法来动态优化上传性能：
-
-### 工作原理
-
-1. **预热阶段**：从 concurrency=1 开始，在 5-10 个请求后评估成功率，如果成功则跳转到目标并发度
-2. **加性增加**：当成功率 > 95% 且延迟健康时，并发度增加 1
-3. **乘性减少**：当成功率 < 70%、被限速或高延迟时，并发度减半，超时时间增加 50%
-
-### 指标
-
-- **EWMA 延迟**：指数加权移动平均（α=0.2）用于延迟平滑
-- **成功率**：在 20 个请求的滑动窗口上计算
-- **延迟健康度**：与固定基线比较以检测退化
-
-### 安全边界
-
-| 参数 | 最小值 | 最大值 |
-|------|--------|--------|
-| 并发度 | 1 | 8 |
-| 超时时间 | 15s | 180s |
-
-### CLI 覆盖
-
-你可以覆盖单个参数，同时保持其他参数自适应：
+### 开发
 
 ```bash
-# 固定并发度，自适应超时
-bce-tool --base-url ... --token ... --upload-concurrency 4
-
-# 固定超时，自适应并发
-bce-tool --base-url ... --token ... --upload-timeout 60
-
-# 完全禁用自适应（使用静态启发式）
-bce-tool --base-url ... --token ... --no-adaptive
-```
-
-## 项目规模策略
-
-该工具根据项目大小使用基于启发式的初始值。启用自适应模式（默认）时，这些值作为 AIMD 算法努力达到的目标值：
-
-| 规模 | Blob 数量 | 批次大小 | 目标并发度 | 目标超时 |
-|------|-----------|----------|------------|----------|
-| 小型 | < 100 | 10 | 1 | 30s |
-| 中型 | 100-499 | 30 | 2 | 45s |
-| 大型 | 500-1999 | 50 | 3 | 60s |
-| 超大型 | 2000+ | 70 | 4 | 90s |
-
-使用 `--no-adaptive` 时，这些值将直接使用，不进行运行时调整。
-
-## 开发
-
-### 运行测试
-
-```bash
-# 运行所有测试
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-
-# 带输出运行
-cargo test -- --nocapture
-
-# 运行特定测试
-cargo test test_config_new
 ```
-
-### 构建
-
-```bash
-# Debug 构建
-cargo build
-
-# Release 构建
-cargo build --release
-
-# 仅检查不构建
-cargo check
-
-# 运行 clippy 检查
-cargo clippy
-```
-
-### 代码结构
-
-- **390+ 单元测试** 覆盖所有主要组件
-- 模块化架构，关注点分离清晰
-- 全程使用 async/await，基于 Tokio 运行时
-- 使用 Rayon 进行并行文件处理
-- 使用 `anyhow` 进行全面的错误处理
-
-## 限制
-
-- 仅处理根目录的 `.gitignore` 和 `.bceignore` 文件（不支持嵌套的忽略文件）
-- 需要网络访问索引 API
-- 最大文件大小：每个文件 128KB
-- 最大批次大小：每次上传批次 1MB
 
 ## 许可证与致谢
 
@@ -520,7 +342,3 @@ cargo clippy
 - **商业 / 工作场景用途** —— 需向上游作者获取商业授权，见 [LICENSE-COMMERCIAL](LICENSE-COMMERCIAL)（联系 missdeer@gmail.com）
 
 本衍生项目的修改部分版权归 [linqiu919](https://github.com/linqiu919) 所有（2026），以相同条款发布。
-
-## 🔗 Friend Links
-
-- 🐧 [**LinuxDO**](https://linux.do) — A community for tech enthusiasts

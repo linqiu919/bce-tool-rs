@@ -1,200 +1,132 @@
+<div align="center">
+
+<img src=".github/assets/bce-tool-logo.svg" alt="bce-tool" width="128" />
+
 # bce-tool
 
-English | [简体中文](README-zh-CN.md)
+**Fast, real-time MCP & CLI client for Better Context Engine.**
 
-A high-performance MCP (Model Context Protocol) server for codebase indexing, semantic search, and prompt enhancement, written in Rust.
+A Rust-powered codebase indexing, semantic search, and prompt enhancement client — native OS file watching, incremental checkpoint sync, and zero-scan hot retrievals for your AI coding assistant.
 
-## Overview
+[![Rust](https://img.shields.io/badge/rust-1.90%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#overview) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#license--attribution) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
 
-bce-tool is a Rust implementation of a codebase context engine that enables AI assistants to search and understand codebases using natural language queries. It provides:
+English · [简体中文](README-zh-CN.md)
 
-- **Real-time codebase indexing** - Automatically indexes your project files and keeps the index up-to-date
-- **Semantic search** - Find relevant code using natural language descriptions
-- **Prompt enhancement** - Enhance user prompts with codebase context for clearer, more actionable requests
-- **Multi-language support** - Works with 50+ programming languages and file types
-- **Incremental updates** - Uses mtime caching to skip unchanged files and only uploads new/modified content
-- **Parallel processing** - Multi-threaded file scanning and processing for faster indexing
-- **Smart exclusions** - Respects `.gitignore`, `.bceignore` and common ignore patterns
+<sub>Questions or suggestions? Click the <a href="https://t.me/+b4fj3lJZBuEyZjQ9">Telegram</a> icon to join our group and share your feedback.</sub>
+
+<sub>Friends · <a href="https://linux.do">🐧 LinuxDO</a></sub>
+
+[Features](#features) · [How it works](#how-it-works) · [Quick start](#quick-start) · [MCP integration](#mcp-integration) · [Tools](#tools) · [CLI & config](#cli--configuration) · [Exclusions](#exclusions--limits) · [Architecture](#architecture)
+
+</div>
+
+---
+
+`bce-tool` is the companion Rust MCP server and one-shot CLI client for [Better Context Engine](https://github.com/linqiu919/better-context-engine) (and compatible ACE endpoints). It watches active workspaces in the background, uploads only changed content chunks, advances checkpoints automatically, and serves fresh codebase context to AI coding assistants with minimal latency.
+
+> [!NOTE]
+> By default, indexing, search, and prompt enhancement require the target directory to be inside a Git repository (pass `--allow-non-git` to opt out) and enforce a **250 MB** indexable project size limit to protect against accidentally uploading personal folders or massive generated datasets.
 
 ## Features
 
-- **MCP Protocol Support** - Full JSON-RPC 2.0 implementation over stdio transport
-- **Adaptive Upload Strategy** - AIMD (Additive Increase, Multiplicative Decrease) algorithm dynamically adjusts concurrency and timeout based on runtime metrics
-- **Multi-encoding Support** - Handles UTF-8, GBK, GB18030, and Windows-1252 encoded files
-- **Concurrent Uploads** - Parallel batch uploads with sliding window for faster indexing of large projects
-- **Mtime Caching** - Tracks file modification times to avoid re-processing unchanged files
-- **Robust Error Handling** - Retry logic with exponential backoff and rate limiting support
+**Real-time indexing & sync**
 
-## Installation
+- **Background file watcher** – In resident MCP mode, lazily attaches a native OS file watcher (`notify`: FSEvents / inotify / ReadDirectoryChangesW) per workspace (LRU cap 16) with 500 ms trailing / 2 s max debounce and `fs::metadata` truth checks.
+- **Automatic checkpoint advancement** – After background uploads, calls `POST /checkpoint-blobs` to advance the server snapshot ahead of your next query or prompt enhancement (silently disables itself on older servers returning `404`/`405`).
+- **Missing-blob probing & content-hash dedup** – Probes `POST /blobs/missing` in 20,000-name chunks before uploading large diffs, and skips re-uploads when `mtime` drifts (e.g. `git checkout` or `touch`) but chunk hashes are unchanged.
+- **Adaptive uploads** – Parallel Rayon file processing paired with an AIMD sliding-window uploader that tunes concurrency and timeouts dynamically.
 
-### Quick Start (Recommended)
+**Incremental retrieval & self-healing**
 
-The easiest way to install and run bce-tool is via npx:
+- **Checkpoint delta protocol** – Persists server-confirmed checkpoint state in `.bce-tool/checkpoint.bin` (isolated per `--base-url`), sending only `(checkpoint_id, added_blobs, deleted_blobs)` on retrieval instead of full manifests.
+- **Automatic recovery** – Falls back to a full manifest automatically on `410 Gone`, self-heals ghost blobs when the server reports `retrieval_status.missing_blobs > 0`, and never caches files whose upload partially failed.
 
-```bash
-npx bce-tool --base-url <API_URL> --token <AUTH_TOKEN>
+**Git-aware & safe filtering**
+
+- **Branch & worktree awareness** – Reads `.git` directly (no git binary required) to report branch and worktree metadata; linked worktrees archive cleanly under the main repository name.
+- **Hierarchical ignores & wholesale dir skips** – Supports nested `.gitignore` and `.bceignore` rules across subdirectories with automatic rescan on rule edits; skips nested `.git` repos, Python virtualenvs (`pyvenv.cfg`), and IDE/AI tool directories before ignore rules run.
+- **Secret protection & multi-encoding** – Excludes private keys and certificates (`*.pem`, `*.key`, `id_rsa`, `id_ed25519`, etc.) by default; decodes UTF-8, GBK, GB18030, and Windows-1252 automatically.
+
+**MCP & CLI versatility**
+
+- **Full MCP stdio server** – JSON-RPC 2.0 with handshake negotiation up to `2025-11-25` and automatic line-delimited / LSP `Content-Length` framing detection.
+- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process), `--enhance-prompt`, or `--index-only`.
+- **Multi-backend prompt enhancer** – Supports BCE/Augment, Claude, OpenAI, Gemini, and Codex endpoints, with an optional bilingual local Web UI (`--no-webbrowser-enhance-prompt` for terminal-only flows).
+
+## Overview
+
+| Item | Value |
+| :--- | :--- |
+| Implementation | Rust (Tokio, Rayon, rustls, notify) |
+| npm package | [`bce-tool`](https://www.npmjs.com/package/bce-tool) (precompiled native binaries via `npx`) |
+| Platforms | macOS Universal (x64 / arm64), Linux (x64 / arm64 musl), Windows (x64 / arm64) |
+| Server | [Better Context Engine](https://github.com/linqiu919/better-context-engine) or any ACE-compatible server |
+| MCP protocol | Handshake negotiation up to `2025-11-25` (`auto` / `lsp` / `line` framing) |
+| Local cache | `.bce-tool/index.bin` (mtime + chunk hashes) & `.bce-tool/checkpoint.bin` (server checkpoint) |
+
+## How it works
+
+```mermaid
+sequenceDiagram
+  participant E as Editor / AI Edit
+  participant W as bce-tool (MCP Session)
+  participant S as BCE Server
+  Note over W,S: First retrieval warms session & starts OS watcher
+  E->>W: Save / delete file
+  W->>W: 500ms debounce + stat verify + hash dedup
+  W->>S: POST /batch-upload (changed chunks only)
+  S-->>S: AST chunk + postings + background embeddings
+  W->>S: POST /checkpoint-blobs (delta)
+  S-->>W: new checkpoint_id (persisted in checkpoint.bin)
+  Note over W,S: Next search_context call
+  W->>S: POST /agents/codebase-retrieval (checkpoint_id, empty delta)
+  S-->>W: curated code context
 ```
 
-This will automatically download the appropriate binary for your platform and run it.
+1. **First retrieval**: scans the workspace with hierarchical ignore rules, probes `/blobs/missing` for large diffs, uploads missing chunks via AIMD, stores the returned `checkpoint_id`, and lazily starts the OS file watcher.
+2. **While you edit**: file changes are debounced (500 ms trailing / 2 s max), verified via `fs::metadata`, deduplicated by content hash, uploaded in the background, and committed to the server snapshot via `POST /checkpoint-blobs`.
+3. **Subsequent retrievals**: flush any sub-500 ms pending paths (0 ms when quiet) and send only the checkpoint delta — skipping full-tree disk scans and letting the server take its O(1) archive fast path.
+4. **Backward compatibility**: automatically falls back when connected to older servers without `/checkpoint-blobs`, `/blobs/missing`, or workspace metadata fields.
 
-**Supported platforms:**
-- Windows (x64)
-- macOS (x64, ARM64)
-- Linux (x64, ARM64)
+> [!TIP]
+> Set `BCE_HTTP_LOG=1` to record full HTTP request/response diagnostics under `.bce-tool/` when debugging server integration or sync behavior.
 
-### From Source
+## Quick start
+
+### Via `npx` (recommended)
 
 ```bash
-# Clone the repository
+# Run as an MCP stdio server
+npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_token
+
+# One-shot codebase search (no resident MCP server — great for scripts & Agent Skills)
+npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_token \
+  --search "Where is authentication implemented?"
+```
+
+### Build from source
+
+Requires **Rust 1.90+** (for `notify` and modern toolchain compatibility):
+
+```bash
 git clone https://github.com/linqiu919/bce-tool-rs.git
-cd bce-tool
-
-# Build release binary
+cd bce-tool-rs
 cargo build --release
-
-# The binary will be at target/release/bce-tool
+# Binary: target/release/bce-tool
 ```
 
-### Requirements
-
-- Rust 1.70 or later
-- An API endpoint for the indexing service
-- Authentication token
-
-## Usage
-
-### Command Line
-
-```bash
-bce-tool --base-url <API_URL> --token <AUTH_TOKEN>
-```
-
-### Arguments
-
-| Argument | Description |
-|----------|-------------|
-| `--base-url` | API base URL for the indexing service (optional for `--enhance-prompt` with third-party endpoints) |
-| `--token` | Authentication token for API access (optional for `--enhance-prompt` with third-party endpoints) |
-| `--transport` | Transport framing: `auto` (default), `lsp`, `line` |
-| `--upload-timeout` | Override upload timeout in seconds (disables adaptive timeout) |
-| `--upload-concurrency` | Override upload concurrency (disables adaptive concurrency) |
-| `--no-adaptive` | Disable adaptive strategy, use static heuristic values |
-| `--no-webbrowser-enhance-prompt` | Disable web browser interaction for enhance_prompt, return API result directly |
-| `--force-xdg-open` | Force using xdg-open instead of explorer.exe in WSL environment |
-| `--allow-non-git` | Allow indexing directories that are not inside a Git repository. By default, indexing/search/enhance refuse non-Git directories to avoid accidentally indexing personal folders (e.g. Downloads) |
-| `--webui-addr` | Bind address and port for the enhance_prompt Web UI server (e.g., `127.0.0.1:8754`, `0.0.0.0:3456`). If not specified, automatically selects an available port on 127.0.0.1. **Warning:** binding to a non-loopback address exposes the unauthenticated Web UI to the network |
-| `--index-only` | Index current directory and exit (no MCP server) |
-| `--search <query>` | One-shot search mode: index the current directory, run codebase retrieval for the query, print the result to stdout, then exit (no MCP server). Useful for scripts and agent skills |
-| `--enhance-prompt` | Enhance a prompt and output the result to stdout, then exit |
-| `--max-lines-per-blob` | Maximum lines per blob chunk (default: 800) |
-| `--retrieval-timeout` | Search retrieval timeout in seconds (default: 180) |
-
-### Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `RUST_LOG` | Set log level (e.g., `info`, `debug`, `warn`) |
-| `PROMPT_ENHANCER` | Control `enhance_prompt` tool exposure: set to `disabled`, `false`, `0`, or `off` to hide and disable the tool |
-| `PROMPT_ENHANCER_ENDPOINT` | Endpoint selection: `new` (default), `old`, `claude`, `openai`, `gemini`, or `codex` (also reads `BCE_ENHANCER_ENDPOINT` as fallback) |
-| `PROMPT_ENHANCER_BASE_URL` | Base URL for third-party API (required for `claude`/`openai`/`gemini`/`codex`) |
-| `PROMPT_ENHANCER_TOKEN` | API key for third-party API (required for `claude`/`openai`/`gemini`/`codex`) |
-| `PROMPT_ENHANCER_MODEL` | Model name override for third-party API (optional) |
-| `PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT` | When set to `1`, `true`, `yes`, or `on`, runs `search_context` before third-party prompt enhancement and injects the retrieval result into the enhancement input |
-
-### Example
-
-```bash
-# Run with debug logging
-RUST_LOG=debug bce-tool --base-url https://api.example.com --token your-token-here
-```
-
-### Transport Framing
-
-By default, the server auto-detects line-delimited JSON vs. LSP `Content-Length` framing.
-If your client requires a specific mode, force it:
-
-```bash
-bce-tool --base-url https://api.example.com --token your-token-here --transport lsp
-```
-
-## MCP Integration
-
-### Codex CLI Configuration
-
-Add to your Codex config file (typically `~/.codex/config.toml`):
-
-```toml
-[mcp_servers.bce-tool]
-command = "npx"
-args = ["bce-tool", "--base-url", "https://api.example.com", "--token", "your-token-here", "--transport", "lsp"]
-env = { RUST_LOG = "info" }
-startup_timeout_ms = 60000
-```
-
-### Claude Desktop Configuration
-
-Add to your Claude Desktop configuration file:
-
-**macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-**Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "bce-tool": {
-      "command": "npx",
-      "args": [
-        "bce-tool",
-        "--base-url", "https://api.example.com",
-        "--token", "your-token-here"
-      ]
-    }
-  }
-}
-```
-
-### OpenCode
-
-For OpenCode or similar agent-style clients, the smoothest setup is usually to disable the browser review step so the enhanced prompt is returned directly to the agent:
-
-```json
-{
-  "mcpServers": {
-    "bce-tool": {
-      "command": "npx",
-      "args": [
-        "bce-tool",
-        "--base-url", "https://api.example.com",
-        "--token", "your-token-here",
-        "--no-webbrowser-enhance-prompt"
-      ]
-    }
-  }
-}
-```
-
-`--transport lsp` can still be added if your MCP client specifically requires LSP framing, but many clients can use the default `auto` mode.
-
-Recommended workflow in OpenCode:
-
-1. Ask the agent to call `enhance_prompt` only when you explicitly want prompt rewriting.
-2. Let the tool return the enhanced result directly.
-3. Have the agent use that returned text as the next implementation prompt.
-
-If you prefer manual review in a browser, omit `--no-webbrowser-enhance-prompt` and complete the Web UI step before expecting the MCP call to finish.
+## MCP integration
 
 ### Claude Code
 
-Run command like below:
-
 ```bash
-claude mcp add-json bce-tool --scope user '{"type":"stdio","command":"npx","args":["bce-tool","--base-url","https://api.example.com/","--token","your-token-here"],"env":{}}'
+claude mcp add-json bce-tool --scope user \
+  '{"type":"stdio","command":"npx","args":["-y","bce-tool","--base-url","https://api.example.com","--token","your-token-here"],"env":{}}'
 ```
 
-Modify `~/.claude/settings.json` to add permission for the tools:
+Optional tool auto-allow in `~/.claude/settings.json`:
 
 ```json
-$ cat settings.local.json
 {
   "permissions": {
     "allow": [
@@ -205,312 +137,202 @@ $ cat settings.local.json
 }
 ```
 
-### Available Tools
+### Codex CLI
 
-#### `search_context`
+Add to `~/.codex/config.toml`:
 
-Search the codebase using natural language queries.
+```toml
+[mcp_servers.bce-tool]
+command = "npx"
+args = ["-y", "bce-tool", "--base-url", "https://api.example.com", "--token", "your-token-here", "--transport", "lsp"]
+env = { RUST_LOG = "info" }
+startup_timeout_ms = 60000
+```
 
-**Parameters:**
+### Claude Desktop / Cursor / generic MCP clients
+
+```json
+{
+  "mcpServers": {
+    "bce-tool": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "bce-tool",
+        "--base-url", "https://api.example.com",
+        "--token", "your-token-here"
+      ]
+    }
+  }
+}
+```
+
+### OpenCode (terminal-only prompt enhancement)
+
+Add `--no-webbrowser-enhance-prompt` so `enhance_prompt` returns directly to the agent without opening a browser review window:
+
+```json
+{
+  "mcpServers": {
+    "bce-tool": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "bce-tool",
+        "--base-url", "https://api.example.com",
+        "--token", "your-token-here",
+        "--no-webbrowser-enhance-prompt"
+      ]
+    }
+  }
+}
+```
+
+## Tools
+
+### `search_context`
+
+Semantic codebase search powered by natural-language descriptions.
 
 | Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `project_root_path` | string | Yes | Absolute path to the project root directory |
-| `query` | string | Yes | Natural language description of the code you're looking for |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root directory |
+| `query` | `string` | Yes | Natural-language description of the behavior, flow, or logic to find |
 
-**Example queries:**
+### `enhance_prompt`
 
-- "Where is the function that handles user authentication?"
-- "What tests are there for the login functionality?"
-- "How is the database connected to the application?"
-- "Find the initialization flow of message queue consumers"
-
-#### `enhance_prompt`
-
-Enhance user prompts by combining codebase context and conversation history to generate clearer, more specific, and actionable prompts.
-
-**How it behaves by default:**
-
-- The MCP tool first calls the prompt-enhancer API.
-- It then starts a small local Web UI and waits for the user to review, edit, and click **Send**.
-- While waiting for that confirmation, the MCP client may look like it has "stopped" after the tool call. This is expected: the tool is waiting for the browser step to finish.
-
-**If you want a fully in-terminal / non-browser flow:**
-
-- Start bce-tool with `--no-webbrowser-enhance-prompt`.
-- In that mode, `enhance_prompt` returns the API result directly to the MCP client without opening a browser.
-- This mode is usually the best fit for agent-style tools such as OpenCode when you want the enhanced prompt to flow straight back into the conversation.
-
-**Parameters:**
+Refines user prompts using codebase context and recent conversation history. By default, opens a local bilingual Web UI for review before returning; pass `--no-webbrowser-enhance-prompt` to return the enhanced prompt directly.
 
 | Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `prompt` | string | Yes | The original prompt to enhance |
-| `conversation_history` | string | Yes | Recent conversation history (5-10 rounds) in format: `User: xxx\nAssistant: yyy` |
-| `project_root_path` | string | No | Absolute path to the project root directory (optional, defaults to current working directory) |
+| :--- | :--- | :---: | :--- |
+| `prompt` | `string` | Yes | Original user prompt to enhance |
+| `conversation_history` | `string` | Yes | Recent exchanges (`User: ...\nAssistant: ...`) |
+| `project_root_path` | `string` | No | Absolute path to the project root (defaults to current working directory) |
 
-**Features:**
+<details>
+<summary><b>Prompt enhancer backends & third-party provider examples</b></summary>
 
-- Automatic language detection (Chinese input → Chinese output, English input → English output)
-- Uses codebase context from indexed files
-- Considers conversation history for better context understanding
+Select the backend via `PROMPT_ENHANCER_ENDPOINT` (`BCE_ENHANCER_ENDPOINT` is also supported as a fallback):
 
-**API Endpoints:**
-
-The tool supports multiple backend endpoints, controlled by the `PROMPT_ENHANCER_ENDPOINT` environment variable (with `BCE_ENHANCER_ENDPOINT` as a backward-compatible fallback):
-
-| Endpoint | Description | Configuration |
-|----------|-------------|---------------|
-| `new` (default) | Augment `/prompt-enhancer` endpoint | Uses `--base-url` and `--token` CLI args |
-| `old` | Augment `/chat-stream` endpoint (streaming) | Uses `--base-url` and `--token` CLI args |
-| `claude` | Claude API (Anthropic `/v1/messages`) | Uses `PROMPT_ENHANCER_*` env vars |
-| `openai` | OpenAI API (ChatGPT `/v1/chat/completions`) | Uses `PROMPT_ENHANCER_*` env vars |
-| `gemini` | Gemini API (Google `/v1beta/models/<model>:streamGenerateContent`) | Uses `PROMPT_ENHANCER_*` env vars |
-| `codex` | Codex API (OpenAI Responses API `/v1/responses`) | Uses `PROMPT_ENHANCER_*` env vars |
-
-**Default Models for Third-Party APIs:**
-
-| Provider | Default Model |
-|----------|---------------|
-| Claude | `claude-sonnet-5` |
-| OpenAI | `gpt-5.6-luna` |
-| Gemini | `gemini-3.7-flash` |
-| Codex | `gpt-5.6-luna` |
-
-**Example using Claude API:**
+| Endpoint | Description | Default model / auth |
+| :--- | :--- | :--- |
+| `new` (default) | BCE / Augment `/prompt-enhancer` | Uses `--base-url` & `--token` |
+| `old` | Legacy `/chat-stream` streaming endpoint | Uses `--base-url` & `--token` |
+| `claude` | Anthropic `/v1/messages` | `claude-sonnet-5` (`PROMPT_ENHANCER_*`) |
+| `openai` | OpenAI `/v1/chat/completions` | `gpt-5.6-luna` (`PROMPT_ENHANCER_*`) |
+| `gemini` | Google `/v1beta/models/<model>:streamGenerateContent` | `gemini-3.7-flash` (`PROMPT_ENHANCER_*`) |
+| `codex` | OpenAI Responses API `/v1/responses` | `gpt-5.6-luna` (`PROMPT_ENHANCER_*`) |
 
 ```bash
-# For MCP server mode, --base-url and --token are still required
-export PROMPT_ENHANCER_ENDPOINT=claude
-export PROMPT_ENHANCER_BASE_URL=https://api.anthropic.com
-export PROMPT_ENHANCER_TOKEN=your-anthropic-api-key
-bce-tool --base-url https://api.example.com --token your-token
-
-# For --enhance-prompt mode with third-party endpoints, --base-url and --token are optional
+# One-shot third-party enhancement (Claude)
 export PROMPT_ENHANCER_ENDPOINT=claude
 export PROMPT_ENHANCER_BASE_URL=https://api.anthropic.com
 export PROMPT_ENHANCER_TOKEN=your-anthropic-api-key
 bce-tool --enhance-prompt "Add user authentication"
 
-# If you also want to inject search_context before third-party enhancement,
-# you must additionally provide BCE search credentials via --base-url/--token
+# Optionally inject BCE search_context into third-party enhancement
 export PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT=1
-bce-tool \
-  --base-url https://api.example.com \
-  --token your-bce-token \
+bce-tool --base-url https://api.example.com --token your-bce-token \
   --enhance-prompt "Add user authentication"
 ```
 
-**Example using Codex API:**
+</details>
 
-```bash
-# Codex uses OpenAI Responses API (/v1/responses)
-export PROMPT_ENHANCER_ENDPOINT=codex
-export PROMPT_ENHANCER_BASE_URL=https://api.openai.com
-export PROMPT_ENHANCER_TOKEN=your-openai-api-key
-# Optional: export PROMPT_ENHANCER_MODEL=codex-mini
-bce-tool --enhance-prompt "Refactor authentication logic"
-```
+## CLI & configuration
 
-**Using `search_context` with third-party enhancement:**
+### Arguments
 
-- Applies only to `claude` / `openai` / `gemini` / `codex`
-- Requires `PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT=1`
-- In MCP server mode, `--base-url` and `--token` are already required
-- In one-shot `--enhance-prompt` mode, enabling this feature also requires `--base-url` and `--token`
-- When explicitly enabled, search failures are returned as real errors instead of silently falling back to plain enhancement
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `--base-url` | — | API base URL (`http://` is preserved; `https://` is added when scheme is omitted). Optional only for one-shot `--enhance-prompt` with third-party endpoints |
+| `--token` | — | Authentication token (`bce_...`). Optional only for one-shot `--enhance-prompt` with third-party endpoints |
+| `--transport` | `auto` | MCP framing mode: `auto`, `lsp`, or `line` |
+| `--search <query>` | — | One-shot search mode: index current directory, print retrieval to stdout, exit |
+| `--index-only` | `false` | Index current directory and exit (no MCP server) |
+| `--enhance-prompt <text>` | — | One-shot prompt enhancement to stdout, then exit |
+| `--allow-non-git` | `false` | Allow indexing/searching directories outside a Git repository |
+| `--max-lines-per-blob` | `800` | Maximum lines per blob chunk |
+| `--retrieval-timeout` | `60` | Search retrieval HTTP timeout in seconds |
+| `--upload-timeout` | adaptive | Fixed upload timeout in seconds (disables adaptive timeout) |
+| `--upload-concurrency` | adaptive | Fixed upload concurrency (disables adaptive concurrency) |
+| `--no-adaptive` | `false` | Disable AIMD adaptive upload strategy and use static scale heuristics |
+| `--no-webbrowser-enhance-prompt` | `false` | Skip the local browser review UI and return enhanced prompts directly |
+| `--webui-addr` | `127.0.0.1:0` | Custom bind address for the enhancer Web UI (warning: non-loopback exposes an unauthenticated UI) |
+| `--force-xdg-open` | `false` | Use `xdg-open` instead of `explorer.exe` under WSL |
 
-## Supported File Types
+### Environment variables
 
-### Programming Languages
+| Variable | Description |
+| :--- | :--- |
+| `RUST_LOG` | Log level written to stderr (e.g. `info`, `debug`, `warn`) |
+| `BCE_HTTP_LOG` | Set to `1` or `true` to log HTTP requests/responses under `.bce-tool/` |
+| `PROMPT_ENHANCER` | Set to `disabled`, `false`, `0`, or `off` to hide and disable the `enhance_prompt` tool |
+| `PROMPT_ENHANCER_ENDPOINT` | Enhancer backend: `new` (default), `old`, `claude`, `openai`, `gemini`, `codex` (`BCE_ENHANCER_ENDPOINT` fallback) |
+| `PROMPT_ENHANCER_BASE_URL` | Base URL for third-party enhancer API |
+| `PROMPT_ENHANCER_TOKEN` | API key for third-party enhancer API |
+| `PROMPT_ENHANCER_MODEL` | Optional model override for third-party enhancer API |
+| `PROMPT_ENHANCER_INCLUDE_SEARCH_CONTEXT` | Set to `1` / `true` / `yes` / `on` to inject `search_context` results into third-party enhancement |
 
-`.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.java`, `.go`, `.rs`, `.cpp`, `.c`, `.h`, `.cs`, `.rb`, `.php`, `.swift`, `.kt`, `.scala`, `.lua`, `.dart`, `.r`, `.jl`, `.ex`, `.hs`, `.zig`, and many more.
+<details>
+<summary><b>AIMD adaptive upload strategy & scale heuristics</b></summary>
 
-### Configuration & Data
+Uploads dynamically adjust concurrency (`1–8`) and timeout (`15s–180s`) using an AIMD controller backed by EWMA latency (`α = 0.2`) and a 20-request sliding success window:
 
-`.json`, `.yaml`, `.yml`, `.toml`, `.xml`, `.ini`, `.conf`, `.md`, `.txt`
+1. **Warmup**: starts at concurrency `1` and jumps to the scale target once initial batches succeed.
+2. **Additive increase**: success rate `> 95%` and healthy latency → `concurrency + 1`.
+3. **Multiplicative decrease**: success rate `< 70%`, `429` rate limit, or high latency → halves concurrency and raises timeout by `50%`.
 
-### Web Technologies
+| Project scale | Blob count | Batch size | Target concurrency | Target timeout |
+| :--- | :--- | :---: | :---: | :---: |
+| Small | `< 100` | 10 | 1 | 30 s |
+| Medium | `100–499` | 30 | 2 | 45 s |
+| Large | `500–1999` | 50 | 3 | 60 s |
+| Extra Large | `2000+` | 70 | 4 | 90 s |
 
-`.html`, `.css`, `.scss`, `.sass`, `.vue`, `.svelte`, `.astro`
+</details>
 
-### Special Files
+## Exclusions & limits
 
-`Makefile`, `Dockerfile`, `Jenkinsfile`, `.gitignore`, `.env.example`, `requirements.txt`, and more.
-
-## Default Exclusions
-
-The following patterns are excluded by default:
-
-- **Dependencies**: `node_modules`, `vendor`, `.venv`, `venv`
-- **Build artifacts**: `target`, `dist`, `build`, `out`, `.next`
-- **Version control**: `.git`, `.svn`, `.hg`
-- **Cache directories**: `__pycache__`, `.cache`, `.pytest_cache`
-- **Binary files**: `*.exe`, `*.dll`, `*.so`, `*.pyc`
-- **Media files**: `*.png`, `*.jpg`, `*.mp4`, `*.pdf`
-- **Lock files**: `package-lock.json`, `yarn.lock`, `Cargo.lock`
-
-### Custom Exclusions
-
-You can customize file filtering by creating a `.bceignore` file in your project root. It uses the same syntax as `.gitignore`:
-
-```gitignore
-# Exclude specific directories
-my-private-folder/
-temp-data/
-
-# Exclude file patterns
-*.local
-*.secret
-```
-
-Both `.gitignore` and `.bceignore` patterns are merged, with `.bceignore` taking precedence in case of conflicts.
+- **Hierarchical ignore files**: supports `.gitignore` and `.bceignore` at both the project root and any subdirectory (deeper rules override ancestors; `.bceignore` overrides `.gitignore` within the same directory; editing ignore files triggers a full rescan automatically).
+- **Wholesale skipped directories** (cannot be re-included via `!` negations): nested Git repos/worktrees (any subdirectory containing `.git`), Python virtualenvs (`pyvenv.cfg`), IDE/AI tool directories (`.claude`, `.cursor`, `.windsurf`, `.trae`, `.roo`, `.idea`, `.vscode`, `.vs`, `.fleet`, `.zed`), VCS dirs (`.git`, `.svn`, `.hg`), `node_modules`, `__pycache__`, `site-packages`, `.mypy_cache`, `.pytest_cache`, `.tox`.
+- **Default excluded patterns**: build artifacts (`target`, `dist`, `build`, `.next`, ...), lock files, binaries/media/fonts/databases, `.bce-tool`, and **private keys / certificates** (`*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.jks`, `*.keystore`, `*.pkcs12`, `*.crt`, `*.cer`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`).
+- **Limits**: 250 MB indexable project cap · 128 KB per file · 1 MB per upload batch · 20,000 blob names per `/blobs/missing` probe batch · up to 16 concurrently watched warm projects per MCP process (LRU eviction).
 
 ## Architecture
 
-```
-bce-tool/
+```text
+bce-tool-rs/
 ├── src/
-│   ├── main.rs          # Entry point and CLI
-│   ├── lib.rs           # Library exports
-│   ├── config.rs        # Configuration and upload strategies
-│   ├── enhancer/
-│   │   ├── mod.rs
-│   │   ├── prompt_enhancer.rs  # Prompt enhancement orchestration
-│   │   ├── server.rs           # Web UI HTTP server
-│   │   └── templates.rs        # Enhancement prompt templates
+│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --index-only)
+│   ├── lib.rs                     # Library exports & USER_AGENT
+│   ├── config.rs                  # Config, extensions, default exclusions & scale strategies
+│   ├── http_logger.rs             # Optional HTTP request/response logger (BCE_HTTP_LOG)
 │   ├── index/
 │   │   ├── mod.rs
-│   │   └── manager.rs   # Core indexing and search logic
+│   │   ├── manager.rs             # Scanning, hierarchical ignore, chunking, checkpoint delta & self-heal
+│   │   └── watcher.rs             # Resident ProjectSessionManager & notify-based background sync
 │   ├── mcp/
 │   │   ├── mod.rs
-│   │   ├── server.rs    # MCP server implementation
-│   │   └── types.rs     # JSON-RPC types
-│   ├── service/
-│   │   ├── mod.rs       # Service module exports
-│   │   ├── common.rs    # Shared types and utilities
-│   │   ├── augment.rs   # Augment New/Old endpoints
-│   │   ├── claude.rs    # Claude API (Anthropic)
-│   │   ├── openai.rs    # OpenAI API
-│   │   ├── gemini.rs    # Gemini API (Google)
-│   │   └── codex.rs     # Codex API (OpenAI Responses API)
-│   ├── strategy/
-│   │   ├── mod.rs
-│   │   ├── adaptive.rs  # AIMD algorithm implementation
-│   │   └── metrics.rs   # EWMA and runtime metrics
-│   ├── tools/
-│   │   ├── mod.rs
-│   │   └── search_context.rs  # Search tool implementation
-│   └── utils/
-│       ├── mod.rs
-│       └── project_detector.rs  # Project utilities
-└── tests/               # Integration tests
-    ├── config_test.rs
-    ├── enhancer_server_test.rs
-    ├── index_test.rs
-    ├── mcp_test.rs
-    ├── prompt_enhancer_test.rs
-    ├── third_party_api_test.rs
-    ├── tools_test.rs
-    └── utils_test.rs
+│   │   ├── server.rs              # MCP stdio JSON-RPC server & session lifecycle
+│   │   └── types.rs               # Protocol types & handshake version negotiation
+│   ├── enhancer/
+│   │   ├── prompt_enhancer.rs     # Multi-backend prompt enhancement & search injection
+│   │   ├── server.rs              # Local bilingual Web UI server
+│   │   └── templates.rs           # Enhancement prompt templates
+│   ├── service/                   # Augment, Claude, OpenAI, Gemini, Codex adapters
+│   ├── strategy/                  # AIMD adaptive concurrency & EWMA metrics
+│   ├── tools/                     # search_context & enhance_prompt MCP tools
+│   └── utils/                     # Git branch/worktree detection & WSL path normalization
+└── tests/                         # Integration tests (460+ unit & integration tests)
 ```
 
-## Adaptive Upload Strategy
-
-The tool uses an AIMD (Additive Increase, Multiplicative Decrease) algorithm inspired by TCP congestion control to dynamically optimize upload performance:
-
-### How It Works
-
-1. **Warmup Phase**: Starts with concurrency=1, evaluates success rate over 5-10 requests, then jumps to target concurrency if successful
-2. **Additive Increase**: When success rate > 95% and latency is healthy, concurrency increases by 1
-3. **Multiplicative Decrease**: When success rate < 70%, rate limited, or high latency, concurrency halves and timeout increases by 50%
-
-### Metrics
-
-- **EWMA Latency**: Exponentially weighted moving average (α=0.2) for latency smoothing
-- **Success Rate**: Calculated over a sliding window of 20 requests
-- **Latency Health**: Compared against a fixed baseline to detect degradation
-
-### Safety Bounds
-
-| Parameter | Minimum | Maximum |
-|-----------|---------|---------|
-| Concurrency | 1 | 8 |
-| Timeout | 15s | 180s |
-
-### CLI Overrides
-
-You can override individual parameters while keeping others adaptive:
+### Development
 
 ```bash
-# Fixed concurrency, adaptive timeout
-bce-tool --base-url ... --token ... --upload-concurrency 4
-
-# Fixed timeout, adaptive concurrency
-bce-tool --base-url ... --token ... --upload-timeout 60
-
-# Disable adaptive entirely (use static heuristic)
-bce-tool --base-url ... --token ... --no-adaptive
-```
-
-## Project Scale Strategies
-
-The tool uses heuristic-based initial values based on project size. With adaptive mode enabled (default), these serve as target values that the AIMD algorithm works toward:
-
-| Scale | Blob Count | Batch Size | Target Concurrency | Target Timeout |
-|-------|------------|------------|-------------------|----------------|
-| Small | < 100 | 10 | 1 | 30s |
-| Medium | 100-499 | 30 | 2 | 45s |
-| Large | 500-1999 | 50 | 3 | 60s |
-| Extra Large | 2000+ | 70 | 4 | 90s |
-
-With `--no-adaptive`, these values are used directly without runtime adjustment.
-
-## Development
-
-### Running Tests
-
-```bash
-# Run all tests
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-
-# Run with output
-cargo test -- --nocapture
-
-# Run specific test
-cargo test test_config_new
 ```
-
-### Building
-
-```bash
-# Debug build
-cargo build
-
-# Release build
-cargo build --release
-
-# Check without building
-cargo check
-
-# Run clippy lints
-cargo clippy
-```
-
-### Code Structure
-
-- **390+ unit tests** covering all major components
-- Modular architecture with clear separation of concerns
-- Async/await throughout using Tokio runtime
-- Parallel file processing using Rayon
-- Comprehensive error handling with `anyhow`
-
-## Limitations
-
-- Only processes the root `.gitignore` and `.bceignore` files (nested ignore files are not supported)
-- Requires network access to the indexing API
-- Maximum file size: 128KB per file
-- Maximum batch size: 1MB per upload batch
 
 ## License & Attribution
 
@@ -520,7 +342,3 @@ This project is a fork of [ace-tool-rs](https://github.com/missdeer/ace-tool-rs)
 - **Commercial / workplace use** — requires a commercial license from the upstream author, see [LICENSE-COMMERCIAL](LICENSE-COMMERCIAL) (contact missdeer@gmail.com)
 
 Modifications in this fork are Copyright (c) 2026 [linqiu919](https://github.com/linqiu919), released under the same terms.
-
-## 🔗 Friend Links
-
-- 🐧 [**LinuxDO**](https://linux.do) — A community for tech enthusiasts
