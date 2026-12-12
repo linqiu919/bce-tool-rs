@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info};
 
 use crate::config::Config;
+use crate::index::ProjectSessionManager;
 use crate::tools::enhance_prompt::{EnhancePromptArgs, EnhancePromptToolDef, ENHANCE_PROMPT_TOOL};
 use crate::tools::search_context::{SearchContextArgs, SearchContextToolDef, SEARCH_CONTEXT_TOOL};
 use crate::tools::{EnhancePromptTool, SearchContextTool};
@@ -244,14 +245,17 @@ pub struct McpServer {
     config: Arc<Config>,
     initial_transport_mode: Option<TransportMode>,
     active_transport_mode: Arc<RwLock<Option<TransportMode>>>,
+    sessions: Arc<ProjectSessionManager>,
 }
 
 impl McpServer {
     pub fn new(config: Arc<Config>, transport_mode: Option<TransportMode>) -> Self {
+        let sessions = Arc::new(ProjectSessionManager::new(config.clone()));
         Self {
             config,
             initial_transport_mode: transport_mode,
             active_transport_mode: Arc::new(RwLock::new(transport_mode)),
+            sessions,
         }
     }
 
@@ -358,7 +362,7 @@ impl McpServer {
             },
             server_info: ServerInfo {
                 name: "bce-tool".to_string(),
-                version: "0.0.9".to_string(),
+                version: "0.0.10".to_string(),
             },
         };
 
@@ -427,7 +431,8 @@ impl McpServer {
                     None => SearchContextArgs::default(),
                 };
 
-                let tool = SearchContextTool::new(self.config.clone());
+                let tool =
+                    SearchContextTool::with_sessions(self.config.clone(), self.sessions.clone());
                 let result = tool.execute(args).await;
 
                 let call_result = CallToolResult {

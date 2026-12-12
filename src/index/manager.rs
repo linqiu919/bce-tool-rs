@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -49,6 +50,17 @@ pub const MAX_PROJECT_BYTES: u64 = 250 * 1024 * 1024;
 /// add latency to the search that triggered the round.
 const MISSING_PROBE_MIN_BLOBS: usize = 16;
 
+/// Maximum blob names per `/blobs/missing` probe request.
+/// Server enforces a 50,000 limit; 20,000 keeps payloads compact (~1.3MB)
+/// while leaving ample headroom.
+const MISSING_PROBE_BATCH_SIZE: usize = 20_000;
+
+/// Maximum persisted checkpoint file size in bytes (64MB)
+const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Current checkpoint cache format version
+const CURRENT_CHECKPOINT_VERSION: u32 = 1;
+
 /// Directory names skipped wholesale (exact match, case-insensitive).
 /// Kept in sync with the server's `toolDirSkip`: the server never chunks or
 /// retrieves these, so uploading them only burns quota.
@@ -77,7 +89,7 @@ const SKIP_DIR_NAMES: &[&str] = &[
 /// Whether a directory below the project root must be skipped without
 /// descending into it. Runs before `.gitignore` / `.bceignore`, so negation
 /// rules such as `!.claude/` cannot re-include it.
-fn is_skipped_dir(path: &Path, project_root: &Path) -> bool {
+pub(crate) fn is_skipped_dir(path: &Path, project_root: &Path) -> bool {
     // The workspace root's own .git does not count
     if path == project_root {
         return false;
@@ -94,6 +106,174 @@ fn is_skipped_dir(path: &Path, project_root: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| SKIP_DIR_NAMES.iter().any(|d| name.eq_ignore_ascii_case(d)))
+}
+
+/// Fast path-only check (no filesystem I/O) used inside the OS file-watcher
+/// callback to immediately drop noise from `.bce-tool` and hard-skipped
+/// directories (such as `.git`, `node_modules`, `__pycache__`).
+pub(crate) fn is_hard_skipped_relative_path(rel_path: &Path) -> bool {
+    for comp in rel_path.components() {
+        if let Some(name) = comp.as_os_str().to_str() {
+            if name.eq_ignore_ascii_case(".bce-tool")
+                || SKIP_DIR_NAMES.iter().any(|d| name.eq_ignore_ascii_case(d))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Hierarchical `.gitignore` / `.bceignore` rule cache keyed by directory
+/// relative to `project_root` (`""` for root, `"a/b"` for subdirectories).
+///
+/// Within each directory, `.bceignore` is added after `.gitignore` so
+/// `.bceignore` rules override `.gitignore` (including `!` negations).
+/// Across directories, deeper rules take precedence over ancestor rules.
+pub(crate) struct HierarchicalIgnore {
+    project_root: PathBuf,
+    /// `None` value records that the directory was checked and has no ignore files.
+    dirs: HashMap<String, Option<Gitignore>>,
+}
+
+impl HierarchicalIgnore {
+    pub(crate) fn new(project_root: PathBuf) -> Self {
+        let mut this = Self {
+            project_root,
+            dirs: HashMap::new(),
+        };
+        this.load_dir_rel("");
+        this
+    }
+
+    /// Ensure ignore files for `abs_dir` have been loaded into the cache.
+    pub(crate) fn load_dir(&mut self, abs_dir: &Path) {
+        let Ok(rel) = abs_dir.strip_prefix(&self.project_root) else {
+            return;
+        };
+        let rel_key = normalize_relative_path(&rel.to_string_lossy());
+        self.load_dir_rel(&rel_key);
+    }
+
+    /// Ensure ignore files for `project_root` and every ancestor directory
+    /// between `project_root` and `abs_path` are loaded.
+    pub(crate) fn ensure_ancestors_loaded(&mut self, abs_path: &Path) {
+        let Ok(rel) = abs_path.strip_prefix(&self.project_root) else {
+            return;
+        };
+        self.load_dir_rel("");
+        let mut acc = String::new();
+        if let Some(parent) = rel.parent() {
+            for comp in parent.components() {
+                let seg = comp.as_os_str().to_string_lossy();
+                if seg.is_empty() {
+                    continue;
+                }
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(&seg);
+                self.load_dir_rel(&acc);
+            }
+        }
+    }
+
+    fn load_dir_rel(&mut self, rel_dir: &str) {
+        if self.dirs.contains_key(rel_dir) {
+            return;
+        }
+        let abs_dir = if rel_dir.is_empty() {
+            self.project_root.clone()
+        } else {
+            self.project_root.join(rel_dir)
+        };
+        let gi = build_dir_ignore_rules(&abs_dir);
+        self.dirs.insert(rel_dir.to_string(), gi);
+    }
+
+    /// Check whether `rel_path` (normalized forward-slash relative path) is
+    /// ignored by any loaded directory rule from deepest ancestor up to root.
+    fn is_entry_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        // Walk candidate rule directories from deepest parent up to root "".
+        let mut dir_opt = match rel_path.rfind('/') {
+            Some(idx) => Some(&rel_path[..idx]),
+            None => Some(""),
+        };
+
+        while let Some(dir) = dir_opt {
+            if let Some(Some(gi)) = self.dirs.get(dir) {
+                let rel_to_dir = if dir.is_empty() {
+                    rel_path
+                } else {
+                    &rel_path[dir.len() + 1..]
+                };
+                let m = gi.matched(rel_to_dir, is_dir);
+                if m.is_ignore() {
+                    return true;
+                }
+                if m.is_whitelist() {
+                    return false;
+                }
+            }
+
+            if dir.is_empty() {
+                dir_opt = None;
+            } else {
+                dir_opt = match dir.rfind('/') {
+                    Some(idx) => Some(&dir[..idx]),
+                    None => Some(""),
+                };
+            }
+        }
+        false
+    }
+
+    /// Check whether `rel_path` or any of its ancestor directories is ignored.
+    /// Checking ancestors is essential for single-path watcher checks where
+    /// parent directories were not pruned by a tree walk.
+    pub(crate) fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        if rel_path.is_empty() {
+            return false;
+        }
+        // Check each strict ancestor directory from shallowest to deepest
+        for (idx, ch) in rel_path.char_indices() {
+            if ch == '/' && self.is_entry_ignored(&rel_path[..idx], true) {
+                return true;
+            }
+        }
+        self.is_entry_ignored(rel_path, is_dir)
+    }
+}
+
+fn build_dir_ignore_rules(abs_dir: &Path) -> Option<Gitignore> {
+    let ignore_files = [".gitignore", ".bceignore"];
+    let paths: Vec<_> = ignore_files
+        .iter()
+        .map(|f| abs_dir.join(f))
+        .filter(|p| p.is_file())
+        .collect();
+
+    if paths.is_empty() {
+        return None;
+    }
+
+    let mut builder = GitignoreBuilder::new(abs_dir);
+    for path in &paths {
+        if let Some(err) = builder.add(path) {
+            warn!(
+                "Error parsing {} (continuing with valid patterns): {}",
+                path.display(),
+                err
+            );
+        }
+    }
+    match builder.build() {
+        Ok(gi) => Some(gi),
+        Err(err) => {
+            warn!("Failed to build ignore rules for {:?}: {}", abs_dir, err);
+            None
+        }
+    }
 }
 
 /// AI-facing notice returned when the project's indexable content exceeds
@@ -177,16 +357,16 @@ pub struct FileEntry {
 
 /// Result of processing a single file
 #[derive(Debug)]
-struct ProcessedFile {
+pub(crate) struct ProcessedFile {
     /// Normalized relative path
-    rel_path: String,
+    pub(crate) rel_path: String,
     /// Processing result
-    result: ProcessedResult,
+    pub(crate) result: ProcessedResult,
 }
 
 /// Processing result variants
 #[derive(Debug)]
-enum ProcessedResult {
+pub(crate) enum ProcessedResult {
     /// Cache hit - reuse existing entry
     Cached { entry: FileEntry },
     /// New or modified file - contains blobs to upload
@@ -261,10 +441,54 @@ struct BlobsPayload {
     deleted_blobs: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct CheckpointBlobsRequest {
+    blobs: BlobsPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<GitMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointBlobsResponse {
+    #[serde(default)]
+    checkpoint_id: Option<String>,
+}
+
+/// Server-acknowledged checkpoint state persisted separately from `index.bin`
+/// so upgrading preserves existing v3 mtime caches and isolates checkpoints by
+/// `base_url`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpointState {
+    version: u32,
+    base_url: String,
+    checkpoint_id: String,
+    /// Sorted, deduplicated blob hashes corresponding to `checkpoint_id`
+    blob_hashes: Vec<String>,
+}
+
+/// Machine-readable retrieval status returned by BCE servers (ignored by
+/// legacy servers that omit the field).
+#[derive(Debug, Deserialize, Default)]
+struct RetrievalStatus {
+    #[serde(default)]
+    missing_blobs: usize,
+}
+
 /// Search response
 #[derive(Debug, Deserialize)]
 struct SearchResponse {
     formatted_retrieval: Option<String>,
+    #[serde(default)]
+    checkpoint_id: Option<String>,
+    #[serde(default)]
+    retrieval_status: Option<RetrievalStatus>,
+}
+
+enum SearchAttempt {
+    Ok(SearchResponse),
+    CheckpointGone,
 }
 
 /// Calculate configuration fingerprint for detecting index-affecting config changes
@@ -288,6 +512,8 @@ pub struct IndexManager {
     max_lines_per_blob: usize,
     compiled_patterns: Vec<(String, Option<Regex>)>,
     index_file_path: PathBuf,
+    checkpoint_file_path: PathBuf,
+    checkpoint_endpoint_unsupported: AtomicBool,
     client: Client,
     runtime_env: RuntimeEnv,
     config_hash: String,
@@ -309,6 +535,7 @@ impl IndexManager {
         let project_root = normalized.local;
 
         let index_file_path = get_index_file_path(&project_root);
+        let checkpoint_file_path = index_file_path.with_file_name("checkpoint.bin");
 
         // Precompile exclude patterns to regex
         let compiled_patterns: Vec<(String, Option<Regex>)> = config
@@ -335,6 +562,8 @@ impl IndexManager {
             max_lines_per_blob: config.max_lines_per_blob,
             compiled_patterns,
             index_file_path,
+            checkpoint_file_path,
+            checkpoint_endpoint_unsupported: AtomicBool::new(false),
             client,
             runtime_env,
             config_hash,
@@ -370,67 +599,399 @@ impl IndexManager {
         &self.config_hash
     }
 
-    fn load_ignore_patterns(&self) -> Option<Gitignore> {
-        build_ignore_rules(&self.project_root)
+    /// Check whether a path should be excluded under hierarchical ignore rules
+    /// and built-in skip/exclude patterns.
+    pub(crate) fn should_exclude_with_ignore(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        ignore: &mut HierarchicalIgnore,
+    ) -> bool {
+        ignore.ensure_ancestors_loaded(path);
+        should_exclude_standalone(
+            path,
+            is_dir,
+            &self.project_root,
+            ignore,
+            &self.compiled_patterns,
+        )
     }
 
-    /// Check if a path should be excluded
-    /// `is_dir` parameter avoids extra filesystem stat calls when available from DirEntry
-    fn should_exclude(&self, path: &Path, is_dir: bool, gitignore: Option<&Gitignore>) -> bool {
-        let relative_path = match path.strip_prefix(&self.project_root) {
-            Ok(p) => p,
-            Err(_) => {
-                // Fail-closed: if we can't determine the relative path, exclude the file for safety
-                // This can happen due to path normalization issues (e.g., Windows \\?\ prefixes)
-                warn!(
-                    "Path prefix mismatch, excluding for safety: {:?} vs {:?}",
-                    path, self.project_root
-                );
-                return true;
-            }
-        };
+    /// Check whether a file matches configured indexable text extensions or filenames.
+    pub(crate) fn is_indexable_file(&self, path: &Path) -> bool {
+        is_indexable_file_standalone(path, &self.text_extensions, &self.text_filenames)
+    }
 
-        if is_dir && is_skipped_dir(path, &self.project_root) {
-            return true;
+    /// Process a single file against an existing `IndexData` (for incremental watcher sync).
+    pub(crate) fn process_single_file(
+        &self,
+        path: &Path,
+        old_index: &IndexData,
+    ) -> Option<ProcessedFile> {
+        process_file_standalone(
+            path,
+            old_index,
+            &self.project_root,
+            &self.text_extensions,
+            &self.text_filenames,
+            &self.compiled_patterns,
+            self.max_lines_per_blob,
+        )
+    }
+
+    /// Collect indexable files under `sub_dir` using an existing hierarchical ignore cache.
+    pub(crate) fn collect_file_paths_in_dir(
+        &self,
+        sub_dir: &Path,
+        ignore: &mut HierarchicalIgnore,
+    ) -> Vec<PathBuf> {
+        ignore.ensure_ancestors_loaded(sub_dir);
+        WalkDir::new(sub_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let is_dir = e.file_type().is_dir();
+                if should_exclude_standalone(
+                    e.path(),
+                    is_dir,
+                    &self.project_root,
+                    ignore,
+                    &self.compiled_patterns,
+                ) {
+                    return false;
+                }
+                if is_dir {
+                    ignore.load_dir(e.path());
+                }
+                true
+            })
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| {
+                is_indexable_file_standalone(e.path(), &self.text_extensions, &self.text_filenames)
+            })
+            .map(|e| e.into_path())
+            .collect()
+    }
+
+    /// Probe missing blobs (when batch is large enough) and upload remaining blobs
+    /// using the adaptive upload strategy. Returns `(uploaded_or_present_names, failed_batch_count)`.
+    pub(crate) async fn upload_blobs_with_probe(&self, blobs: Vec<Blob>) -> (Vec<String>, usize) {
+        let mut uploaded_blob_names: Vec<String> = Vec::new();
+        let mut failed_batch_count: usize = 0;
+
+        let (to_upload, present) = self.skip_present_blobs(blobs).await;
+        uploaded_blob_names.extend(present);
+
+        if !to_upload.is_empty() {
+            let blobs_count = to_upload.len();
+            let mut strategy =
+                AdaptiveStrategy::new(blobs_count, self.cli_overrides.clone(), !self.no_adaptive);
+
+            info!(
+                "Uploading {} new chunks (adaptive: {}, initial concurrency: {}, timeout: {}s)",
+                blobs_count,
+                !self.no_adaptive,
+                strategy.concurrency(),
+                strategy.timeout_ms() / 1000
+            );
+
+            let (names, failed) = self.upload_blobs_adaptive(to_upload, &mut strategy).await;
+            uploaded_blob_names.extend(names);
+            failed_batch_count = failed;
         }
 
-        let path_str = normalize_relative_path(&relative_path.to_string_lossy());
+        (uploaded_blob_names, failed_batch_count)
+    }
 
-        // Check gitignore
-        if let Some(gi) = gitignore {
-            if gi.matched(&path_str, is_dir).is_ignore() {
-                return true;
-            }
+    /// Best-effort `POST /checkpoint-blobs` call used after background watcher
+    /// syncs so the server advances the workspace snapshot before the next
+    /// retrieval or `prompt-enhancer` call. Silently disables itself on 404/405
+    /// for older servers.
+    pub(crate) async fn sync_checkpoint(&self, index_data: &IndexData) {
+        if self.checkpoint_endpoint_unsupported.load(Ordering::Relaxed) {
+            return;
         }
 
-        // Check exclude patterns using precompiled regexes
-        let path_parts: Vec<&str> = path_str.split('/').collect();
-        for (pattern, compiled_regex) in &self.compiled_patterns {
-            if let Some(regex) = compiled_regex {
-                // Check each path component
-                for part in &path_parts {
-                    if regex.is_match(part) {
-                        return true;
-                    }
-                }
-                // Check full path
-                if regex.is_match(&path_str) {
-                    return true;
-                }
+        let current_blobs = Self::sorted_unique_blobs(index_data);
+        if current_blobs.is_empty() {
+            return;
+        }
+
+        let prev_ckpt = self.load_checkpoint();
+        let initial_payload = Self::build_blobs_payload(&current_blobs, prev_ckpt.as_ref());
+
+        // No blob delta against the already-confirmed checkpoint -> skip HTTP call.
+        if initial_payload.checkpoint_id.is_some()
+            && initial_payload.added_blobs.is_empty()
+            && initial_payload.deleted_blobs.is_empty()
+        {
+            return;
+        }
+
+        let url = format!("{}/checkpoint-blobs", self.base_url);
+        let ws = workspace_report(&self.project_root);
+        let mut payload = initial_payload;
+
+        // At most two rounds: the second only when the server returns 410 Gone
+        // for a stale checkpoint_id, in which case we retry once with full blobs.
+        for round in 0..2 {
+            let used_checkpoint = payload.checkpoint_id.is_some();
+            let request = CheckpointBlobsRequest {
+                blobs: payload,
+                project_name: ws.project_name.clone(),
+                git: ws.git.clone(),
+            };
+
+            let request_id = generate_request_id();
+            let start_time = Instant::now();
+            let http_request_log = if http_logger::is_enabled() {
+                let request_body = serde_json::to_string(&request).ok();
+                Some(HttpRequestLog {
+                    method: "POST".to_string(),
+                    url: url.clone(),
+                    headers: http_logger::extract_headers_from_builder(
+                        "application/json",
+                        USER_AGENT,
+                        &request_id,
+                        get_session_id(),
+                        &self.token,
+                    ),
+                    body: request_body,
+                })
             } else {
-                // Fallback to string matching if regex failed to compile
-                for part in &path_parts {
-                    if *part == pattern {
-                        return true;
+                None
+            };
+
+            let response = self
+                .client
+                .post(&url)
+                .timeout(Duration::from_secs(20))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .header("x-request-id", &request_id)
+                .header("x-request-session-id", get_session_id())
+                .header("Authorization", format!("Bearer {}", self.token))
+                .json(&request)
+                .send()
+                .await;
+
+            let duration_ms = start_time.elapsed().as_millis() as u64;
+
+            match response {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let response_headers = if http_logger::is_enabled() {
+                        http_logger::extract_response_headers(&resp)
+                    } else {
+                        Vec::new()
+                    };
+                    let body_text = resp.text().await.unwrap_or_default();
+
+                    if let Some(ref req_log) = http_request_log {
+                        let response_log = HttpResponseLog {
+                            status: status.as_u16(),
+                            headers: response_headers,
+                            body: Some(body_text.clone()),
+                        };
+                        let err_msg = (!status.is_success())
+                            .then(|| format!("Checkpoint sync HTTP {}", status));
+                        http_logger::log_request(
+                            Some(&self.project_root),
+                            req_log,
+                            Some(&response_log),
+                            duration_ms,
+                            err_msg.as_deref(),
+                        );
                     }
+
+                    if status == reqwest::StatusCode::NOT_FOUND
+                        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    {
+                        info!(
+                            "Server does not expose /checkpoint-blobs ({}); checkpoints will advance on search",
+                            status
+                        );
+                        self.checkpoint_endpoint_unsupported
+                            .store(true, Ordering::Relaxed);
+                        return;
+                    }
+
+                    if used_checkpoint && status == reqwest::StatusCode::GONE && round == 0 {
+                        warn!(
+                            "Checkpoint rejected (410 Gone) during background sync; retrying with full manifest"
+                        );
+                        self.clear_checkpoint();
+                        payload = BlobsPayload {
+                            checkpoint_id: None,
+                            added_blobs: current_blobs.clone(),
+                            deleted_blobs: Vec::new(),
+                        };
+                        continue;
+                    }
+
+                    if !status.is_success() {
+                        warn!(
+                            "Background checkpoint sync failed (HTTP {}): {}",
+                            status, body_text
+                        );
+                        return;
+                    }
+
+                    if let Ok(parsed) = serde_json::from_str::<CheckpointBlobsResponse>(&body_text)
+                    {
+                        if let Some(new_ckpt_id) =
+                            parsed.checkpoint_id.as_deref().filter(|id| !id.is_empty())
+                        {
+                            let next_state = CheckpointState {
+                                version: CURRENT_CHECKPOINT_VERSION,
+                                base_url: self.base_url.clone(),
+                                checkpoint_id: new_ckpt_id.to_string(),
+                                blob_hashes: current_blobs,
+                            };
+                            if let Err(e) = self.save_checkpoint(&next_state) {
+                                warn!("Failed to persist background checkpoint state: {}", e);
+                            } else {
+                                info!("Background checkpoint advanced to {}", new_ckpt_id);
+                            }
+                        }
+                    }
+                    return;
                 }
-                if path_str == *pattern {
-                    return true;
+                Err(e) => {
+                    if let Some(ref req_log) = http_request_log {
+                        http_logger::log_request(
+                            Some(&self.project_root),
+                            req_log,
+                            None,
+                            duration_ms,
+                            Some(&e.to_string()),
+                        );
+                    }
+                    warn!("Background checkpoint sync request failed: {}", e);
+                    return;
                 }
             }
         }
+    }
 
-        false
+    /// Execute retrieval using an already-synced in-memory `IndexData` without
+    /// rescanning the filesystem. Returns `(formatted_text, healed_index)` where
+    /// `healed_index` is `Some(updated_index)` if automatic missing-blob self-heal
+    /// ran and refreshed local entries.
+    pub(crate) async fn search_with_index(
+        &self,
+        query: &str,
+        initial_index: &IndexData,
+    ) -> Result<(String, Option<IndexData>)> {
+        let mut healed = false;
+        let mut refreshed_index: Option<IndexData> = None;
+
+        loop {
+            let index_ref = refreshed_index.as_ref().unwrap_or(initial_index);
+            let current_blobs = Self::sorted_unique_blobs(index_ref);
+            if current_blobs.is_empty() {
+                return Err(anyhow!("No blobs found after indexing"));
+            }
+
+            let prev_ckpt = self.load_checkpoint();
+            let payload = Self::build_blobs_payload(&current_blobs, prev_ckpt.as_ref());
+
+            if let Some(ref ckpt_id) = payload.checkpoint_id {
+                info!(
+                    "Searching {} chunks via checkpoint {} (+{} / -{} delta)...",
+                    current_blobs.len(),
+                    ckpt_id,
+                    payload.added_blobs.len(),
+                    payload.deleted_blobs.len()
+                );
+            } else {
+                info!(
+                    "Searching {} chunks (full manifest)...",
+                    current_blobs.len()
+                );
+            }
+
+            let search_response = match self.execute_search_once(query, payload).await? {
+                SearchAttempt::Ok(resp) => resp,
+                SearchAttempt::CheckpointGone => {
+                    warn!("Server rejected checkpoint (410 Gone); falling back to full manifest");
+                    self.clear_checkpoint();
+                    let full_payload = BlobsPayload {
+                        checkpoint_id: None,
+                        added_blobs: current_blobs.clone(),
+                        deleted_blobs: Vec::new(),
+                    };
+                    match self.execute_search_once(query, full_payload).await? {
+                        SearchAttempt::Ok(resp) => resp,
+                        SearchAttempt::CheckpointGone => {
+                            return Err(anyhow!(
+                                "Search failed: server returned 410 Gone for full manifest"
+                            ));
+                        }
+                    }
+                }
+            };
+
+            let missing_blobs = search_response
+                .retrieval_status
+                .as_ref()
+                .map(|s| s.missing_blobs)
+                .unwrap_or(0);
+
+            if !healed && missing_blobs > 0 {
+                warn!(
+                    "Server reported {} missing blob(s) in checkpoint; attempting automatic self-heal",
+                    missing_blobs
+                );
+                healed = true;
+                if let Err(e) = self.heal_missing_blobs(&current_blobs).await {
+                    warn!(
+                        "Automatic self-heal failed ({}); returning server response",
+                        e
+                    );
+                } else {
+                    refreshed_index = Some(self.load_index());
+                    continue;
+                }
+            }
+
+            if missing_blobs == 0 {
+                if let Some(new_ckpt_id) = search_response
+                    .checkpoint_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                {
+                    let unchanged = prev_ckpt.as_ref().is_some_and(|p| {
+                        p.checkpoint_id == new_ckpt_id && p.blob_hashes == current_blobs
+                    });
+                    if !unchanged {
+                        let next_state = CheckpointState {
+                            version: CURRENT_CHECKPOINT_VERSION,
+                            base_url: self.base_url.clone(),
+                            checkpoint_id: new_ckpt_id.to_string(),
+                            blob_hashes: current_blobs,
+                        };
+                        if let Err(e) = self.save_checkpoint(&next_state) {
+                            warn!("Failed to persist checkpoint state: {}", e);
+                        }
+                    }
+                }
+            }
+
+            let text = match search_response.formatted_retrieval {
+                Some(result) if !result.is_empty() => {
+                    info!("Search complete");
+                    result
+                }
+                _ => {
+                    info!("No relevant code found");
+                    "No relevant code context found for your query.".to_string()
+                }
+            };
+
+            return Ok((text, refreshed_index));
+        }
     }
 
     /// Simple pattern matching (supports * and ?) - kept for tests
@@ -512,6 +1073,63 @@ impl IndexManager {
 
         fs::rename(&tmp_path, &self.index_file_path)?;
         Ok(())
+    }
+
+    /// Load persisted server checkpoint state for the current `base_url`
+    fn load_checkpoint(&self) -> Option<CheckpointState> {
+        if !self.checkpoint_file_path.exists() {
+            return None;
+        }
+        let metadata = fs::metadata(&self.checkpoint_file_path).ok()?;
+        if metadata.len() > MAX_CHECKPOINT_BYTES {
+            warn!(
+                "Checkpoint file too large ({} bytes), ignoring",
+                metadata.len()
+            );
+            return None;
+        }
+        let bytes = fs::read(&self.checkpoint_file_path).ok()?;
+        let options = bincode::DefaultOptions::new().with_limit(bytes.len() as u64);
+        match options.deserialize::<CheckpointState>(&bytes) {
+            Ok(state)
+                if state.version == CURRENT_CHECKPOINT_VERSION
+                    && state.base_url == self.base_url
+                    && !state.checkpoint_id.is_empty() =>
+            {
+                Some(state)
+            }
+            Ok(_) => None,
+            Err(e) => {
+                warn!("Failed to deserialize checkpoint state: {}, ignoring", e);
+                None
+            }
+        }
+    }
+
+    /// Persist server checkpoint state atomically
+    fn save_checkpoint(&self, state: &CheckpointState) -> Result<()> {
+        let options = bincode::DefaultOptions::new().with_limit(MAX_CHECKPOINT_BYTES);
+        let bytes = options.serialize(state)?;
+        let tmp_path = self.checkpoint_file_path.with_extension("bin.tmp");
+
+        fs::write(&tmp_path, &bytes)?;
+
+        #[cfg(windows)]
+        if self.checkpoint_file_path.exists() {
+            fs::remove_file(&self.checkpoint_file_path)?;
+        }
+
+        fs::rename(&tmp_path, &self.checkpoint_file_path)?;
+        Ok(())
+    }
+
+    /// Remove persisted checkpoint state (e.g. on 410 Gone or self-heal)
+    fn clear_checkpoint(&self) {
+        if let Err(e) = fs::remove_file(&self.checkpoint_file_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("Failed to remove checkpoint state: {}", e);
+            }
+        }
     }
 
     /// Read file with encoding detection (avoids updating file access time on Windows)
@@ -645,13 +1263,26 @@ impl IndexManager {
     /// Collect all text files
     pub fn collect_files(&self) -> Result<Vec<Blob>> {
         let mut blobs = Vec::new();
-        let gitignore = self.load_ignore_patterns();
+        let mut ignore = HierarchicalIgnore::new(self.project_root.clone());
 
         for entry in WalkDir::new(&self.project_root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
-                !self.should_exclude(e.path(), e.file_type().is_dir(), gitignore.as_ref())
+                let is_dir = e.file_type().is_dir();
+                if should_exclude_standalone(
+                    e.path(),
+                    is_dir,
+                    &self.project_root,
+                    &ignore,
+                    &self.compiled_patterns,
+                ) {
+                    return false;
+                }
+                if is_dir {
+                    ignore.load_dir(e.path());
+                }
+                true
             })
         {
             let entry = match entry {
@@ -1348,31 +1979,12 @@ impl IndexManager {
         // worktree of an already-indexed repository has no local cache, yet
         // the server already holds nearly all of its content-addressed
         // blobs: one probe per round skips those instead of re-sending them.
-        let mut uploaded_blob_names: Vec<String> = Vec::new();
-        let mut failed_batch_count: usize = 0;
-
-        let (new_blobs, present) = self.skip_present_blobs(new_blobs).await;
-        uploaded_blob_names.extend(present);
-
-        if !new_blobs.is_empty() {
-            let blobs_count = new_blobs.len();
-            let mut strategy =
-                AdaptiveStrategy::new(blobs_count, self.cli_overrides.clone(), !self.no_adaptive);
-
-            info!(
-                "Uploading {} new chunks (adaptive: {}, initial concurrency: {}, timeout: {}s)",
-                blobs_count,
-                !self.no_adaptive,
-                strategy.concurrency(),
-                strategy.timeout_ms() / 1000
-            );
-
-            let (names, failed) = self.upload_blobs_adaptive(new_blobs, &mut strategy).await;
-            uploaded_blob_names.extend(names);
-            failed_batch_count = failed;
+        let (uploaded_blob_names, failed_batch_count) = if !new_blobs.is_empty() {
+            self.upload_blobs_with_probe(new_blobs).await
         } else {
             info!("No new files to upload, using cached index");
-        }
+            (Vec::new(), 0)
+        };
 
         // Step 6: Files whose blobs did not all reach the server must NOT be
         // recorded as indexed. Dropping their entries makes the next round's
@@ -1501,6 +2113,8 @@ impl IndexManager {
     }
 
     /// POST /blobs/missing: the subset of `names` the server does not hold.
+    /// Automatically chunks large manifests so we stay well below the server's
+    /// per-probe cap (50,000).
     async fn probe_missing(&self, names: &[String]) -> Result<Vec<String>> {
         #[derive(Serialize)]
         struct Probe<'a> {
@@ -1511,35 +2125,85 @@ impl IndexManager {
             missing: Vec<String>,
         }
         let url = format!("{}/blobs/missing", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(20))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", USER_AGENT)
-            .header("x-request-id", generate_request_id())
-            .header("x-request-session-id", get_session_id())
-            .header("Authorization", format!("Bearer {}", self.token))
-            .json(&Probe { blob_names: names })
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(anyhow!("HTTP {}", status));
+        let mut all_missing = Vec::new();
+
+        for chunk in names.chunks(MISSING_PROBE_BATCH_SIZE) {
+            let response = self
+                .client
+                .post(&url)
+                .timeout(Duration::from_secs(20))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .header("x-request-id", generate_request_id())
+                .header("x-request-session-id", get_session_id())
+                .header("Authorization", format!("Bearer {}", self.token))
+                .json(&Probe { blob_names: chunk })
+                .send()
+                .await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(anyhow!("HTTP {}", status));
+            }
+            all_missing.extend(response.json::<ProbeResponse>().await?.missing);
         }
-        Ok(response.json::<ProbeResponse>().await?.missing)
+
+        Ok(all_missing)
+    }
+
+    /// Collect sorted, deduplicated blob hashes from an `IndexData` snapshot.
+    fn sorted_unique_blobs(index_data: &IndexData) -> Vec<String> {
+        let mut blobs = index_data.get_all_blob_hashes();
+        blobs.sort_unstable();
+        blobs.dedup();
+        blobs
+    }
+
+    /// Build a delta `BlobsPayload` against the last confirmed checkpoint when
+    /// it is smaller than sending the full manifest; otherwise send full blobs.
+    fn build_blobs_payload(
+        current_blobs: &[String],
+        prev: Option<&CheckpointState>,
+    ) -> BlobsPayload {
+        if let Some(prev) = prev {
+            let prev_set: HashSet<&str> = prev.blob_hashes.iter().map(String::as_str).collect();
+            let curr_set: HashSet<&str> = current_blobs.iter().map(String::as_str).collect();
+
+            let added_blobs: Vec<String> = current_blobs
+                .iter()
+                .filter(|b| !prev_set.contains(b.as_str()))
+                .cloned()
+                .collect();
+            let deleted_blobs: Vec<String> = prev
+                .blob_hashes
+                .iter()
+                .filter(|b| !curr_set.contains(b.as_str()))
+                .cloned()
+                .collect();
+
+            // When delta is at least as large as the full manifest (e.g. switching
+            // to a very different branch), a fresh full payload is cheaper.
+            if added_blobs.len() + deleted_blobs.len() < current_blobs.len() {
+                return BlobsPayload {
+                    checkpoint_id: Some(prev.checkpoint_id.clone()),
+                    added_blobs,
+                    deleted_blobs,
+                };
+            }
+        }
+
+        BlobsPayload {
+            checkpoint_id: None,
+            added_blobs: current_blobs.to_vec(),
+            deleted_blobs: Vec::new(),
+        }
     }
 
     /// Retrieval request for the current workspace state.
-    fn search_request(&self, query: &str, blob_names: Vec<String>) -> SearchRequest {
+    fn search_request(&self, query: &str, blobs: BlobsPayload) -> SearchRequest {
         let ws = workspace_report(&self.project_root);
         SearchRequest {
             information_request: query.to_string(),
-            blobs: BlobsPayload {
-                checkpoint_id: None,
-                added_blobs: blob_names,
-                deleted_blobs: Vec::new(),
-            },
+            blobs,
             dialog: Vec::new(),
             max_output_length: 0,
             disable_codebase_retrieval: false,
@@ -1549,34 +2213,11 @@ impl IndexManager {
         }
     }
 
-    /// Search code context
-    pub async fn search_context(&self, query: &str) -> Result<String> {
-        info!("Starting search: {}", query);
-
-        // Auto-index first
-        let index_result = self.index_project().await;
-        if index_result.status == "error" {
-            return Err(anyhow!("Failed to index project: {}", index_result.message));
-        }
-        if index_result.status == "partial" {
-            warn!(
-                "Indexing completed with some failures: {}",
-                index_result.message
-            );
-        }
-
-        // Load index
-        let index_data = self.load_index();
-        let blob_names = index_data.get_all_blob_hashes();
-        if blob_names.is_empty() {
-            return Err(anyhow!("No blobs found after indexing"));
-        }
-
-        // Execute search
-        info!("Searching {} chunks...", blob_names.len());
-
+    /// Execute one retrieval HTTP round (with legacy unknown-field fallback).
+    async fn execute_search_once(&self, query: &str, blobs: BlobsPayload) -> Result<SearchAttempt> {
         let url = format!("{}/agents/codebase-retrieval", self.base_url);
-        let mut request = self.search_request(query, blob_names);
+        let used_checkpoint = blobs.checkpoint_id.is_some();
+        let mut request = self.search_request(query, blobs);
 
         // Two passes at most: the second only when the server rejected the
         // workspace fields as unknown JSON (older build) — resend bare.
@@ -1643,6 +2284,9 @@ impl IndexManager {
                                 Some(&format!("Search failed: {} - {}", status, text)),
                             );
                         }
+                        if used_checkpoint && status == reqwest::StatusCode::GONE {
+                            return Ok(SearchAttempt::CheckpointGone);
+                        }
                         if attempt == 0
                             && (request.git.is_some() || request.project_name.is_some())
                             && is_unknown_field_rejection(status.as_u16(), &text)
@@ -1673,17 +2317,7 @@ impl IndexManager {
                     }
 
                     let search_response: SearchResponse = serde_json::from_str(&body_text)?;
-
-                    return match search_response.formatted_retrieval {
-                        Some(result) if !result.is_empty() => {
-                            info!("Search complete");
-                            Ok(result)
-                        }
-                        _ => {
-                            info!("No relevant code found");
-                            Ok("No relevant code context found for your query.".to_string())
-                        }
-                    };
+                    return Ok(SearchAttempt::Ok(search_response));
                 }
                 Err(e) => {
                     let error_msg = e.to_string();
@@ -1701,6 +2335,76 @@ impl IndexManager {
             }
         }
         Err(anyhow!("Search failed: retries exhausted"))
+    }
+
+    /// Re-upload blobs reported missing by the server so stale local
+    /// `index.bin` entries self-heal without manual intervention.
+    async fn heal_missing_blobs(&self, current_blobs: &[String]) -> Result<()> {
+        self.clear_checkpoint();
+        let mut index_data = self.load_index();
+
+        match self.probe_missing(current_blobs).await {
+            Ok(missing) if !missing.is_empty() => {
+                let missing_set: HashSet<String> = missing.into_iter().collect();
+                let before = index_data.entries.len();
+                index_data
+                    .entries
+                    .retain(|_, entry| !entry.blob_hashes.iter().any(|h| missing_set.contains(h)));
+                let evicted = before.saturating_sub(index_data.entries.len());
+                warn!(
+                    "Evicting {} stale file entries ({} missing blobs) from local index for re-upload",
+                    evicted,
+                    missing_set.len()
+                );
+            }
+            Ok(_) => {
+                warn!(
+                    "Server reported missing blobs but probe returned none; clearing local index entries for full re-sync"
+                );
+                index_data.entries.clear();
+            }
+            Err(e) => {
+                warn!(
+                    "Missing-blob probe failed during self-heal ({}); clearing local index entries for full re-sync",
+                    e
+                );
+                index_data.entries.clear();
+            }
+        }
+
+        if let Err(e) = self.save_index(&index_data) {
+            warn!("Failed to save trimmed index before self-heal: {}", e);
+        }
+
+        let reindex = self.index_project().await;
+        if reindex.status == "error" {
+            return Err(anyhow!(
+                "Failed to re-index missing blobs: {}",
+                reindex.message
+            ));
+        }
+        Ok(())
+    }
+
+    /// Search code context
+    pub async fn search_context(&self, query: &str) -> Result<String> {
+        info!("Starting search: {}", query);
+
+        // Auto-index first
+        let index_result = self.index_project().await;
+        if index_result.status == "error" {
+            return Err(anyhow!("Failed to index project: {}", index_result.message));
+        }
+        if index_result.status == "partial" {
+            warn!(
+                "Indexing completed with some failures: {}",
+                index_result.message
+            );
+        }
+
+        let index_data = self.load_index();
+        let (text, _) = self.search_with_index(query, &index_data).await?;
+        Ok(text)
     }
 }
 
@@ -1861,6 +2565,18 @@ fn process_file_standalone(
         blob_hashes,
     };
 
+    // Content-hash dedup: if mtime/size drifted (e.g. git checkout, touch,
+    // no-op save) but the chunk hashes match the previously uploaded entry,
+    // refresh mtime locally and skip re-uploading.
+    if let Some(cached) = old_index.entries.get(&rel_path) {
+        if !entry.blob_hashes.is_empty() && cached.blob_hashes == entry.blob_hashes {
+            return Some(ProcessedFile {
+                rel_path,
+                result: ProcessedResult::Cached { entry },
+            });
+        }
+    }
+
     Some(ProcessedFile {
         rel_path,
         result: ProcessedResult::New { blobs, entry },
@@ -1908,37 +2624,6 @@ fn split_file_content_standalone(
     blobs
 }
 
-fn build_ignore_rules(project_root: &Path) -> Option<Gitignore> {
-    let ignore_files = [".gitignore", ".bceignore"];
-    let paths: Vec<_> = ignore_files
-        .iter()
-        .map(|f| project_root.join(f))
-        .filter(|p| p.exists())
-        .collect();
-
-    if paths.is_empty() {
-        return None;
-    }
-
-    let mut builder = GitignoreBuilder::new(project_root);
-    for path in &paths {
-        if let Some(err) = builder.add(path) {
-            warn!(
-                "Error parsing {} (continuing with valid patterns): {}",
-                path.file_name().unwrap_or_default().to_string_lossy(),
-                err
-            );
-        }
-    }
-    match builder.build() {
-        Ok(gi) => Some(gi),
-        Err(err) => {
-            warn!("Failed to build ignore rules: {}", err);
-            None
-        }
-    }
-}
-
 /// Standalone file path collection for use in spawn_blocking
 fn collect_file_paths_standalone(
     project_root: &Path,
@@ -1946,19 +2631,21 @@ fn collect_file_paths_standalone(
     text_filenames: &HashSet<String>,
     compiled_patterns: &[(String, Option<Regex>)],
 ) -> Vec<PathBuf> {
-    let gitignore = build_ignore_rules(project_root);
+    let mut ignore = HierarchicalIgnore::new(project_root.to_path_buf());
 
     WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            !should_exclude_standalone(
-                e.path(),
-                e.file_type().is_dir(),
-                project_root,
-                gitignore.as_ref(),
-                compiled_patterns,
-            )
+            let is_dir = e.file_type().is_dir();
+            if should_exclude_standalone(e.path(), is_dir, project_root, &ignore, compiled_patterns)
+            {
+                return false;
+            }
+            if is_dir {
+                ignore.load_dir(e.path());
+            }
+            true
         })
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
@@ -1972,7 +2659,7 @@ fn should_exclude_standalone(
     path: &Path,
     is_dir: bool,
     project_root: &Path,
-    gitignore: Option<&Gitignore>,
+    ignore: &HierarchicalIgnore,
     compiled_patterns: &[(String, Option<Regex>)],
 ) -> bool {
     let relative_path = match path.strip_prefix(project_root) {
@@ -1994,11 +2681,9 @@ fn should_exclude_standalone(
 
     let path_str = normalize_relative_path(&relative_path.to_string_lossy());
 
-    // Check gitignore
-    if let Some(gi) = gitignore {
-        if gi.matched(&path_str, is_dir).is_ignore() {
-            return true;
-        }
+    // Check hierarchical .gitignore / .bceignore
+    if ignore.is_ignored(&path_str, is_dir) {
+        return true;
     }
 
     // Check exclude patterns using precompiled regexes

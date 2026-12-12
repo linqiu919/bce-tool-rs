@@ -405,6 +405,20 @@ fn default_exclude_patterns() -> Vec<String> {
         "*.db",
         "*.sqlite",
         "*.sqlite3",
+        // Private keys and certificates
+        "*.pem",
+        "*.key",
+        "*.pfx",
+        "*.p12",
+        "*.jks",
+        "*.keystore",
+        "*.pkcs12",
+        "*.crt",
+        "*.cer",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
         // bce-tool directory
         ".bce-tool",
     ]

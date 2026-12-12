@@ -1,6 +1,6 @@
 [package]
 name = "bce-tool"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2021"
 description = "MCP server for codebase indexing, semantic search, and prompt enhancement"
 license = "GPL-3.0-only OR LicenseRef-Commercial"
@@ -53,6 +53,7 @@ futures = "0.3"
 
 # File system utilities
 walkdir = "2"
+notify = "8"
 
 # Regex for pattern matching
 regex = "1"

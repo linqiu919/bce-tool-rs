@@ -8,7 +8,7 @@ use serde_json::json;
 use tracing::{error, info};
 
 use crate::config::Config;
-use crate::index::IndexManager;
+use crate::index::{IndexManager, ProjectSessionManager};
 
 /// Tool definition for MCP
 pub struct SearchContextToolDef {
@@ -95,11 +95,22 @@ pub struct ToolResult {
 /// Search context tool
 pub struct SearchContextTool {
     config: Arc<Config>,
+    sessions: Option<Arc<ProjectSessionManager>>,
 }
 
 impl SearchContextTool {
     pub fn new(config: Arc<Config>) -> Self {
-        Self { config }
+        Self {
+            config,
+            sessions: None,
+        }
+    }
+
+    pub fn with_sessions(config: Arc<Config>, sessions: Arc<ProjectSessionManager>) -> Self {
+        Self {
+            config,
+            sessions: Some(sessions),
+        }
     }
 
     /// Execute the tool
@@ -153,18 +164,24 @@ impl SearchContextTool {
 
         info!("Executing search_context for: {}", project_root);
 
-        // Create index manager and execute search
-        let manager = match IndexManager::new(self.config.clone(), project_path) {
-            Ok(m) => m,
-            Err(e) => {
-                error!("Failed to create IndexManager: {}", e);
-                return ToolResult {
-                    text: format!("Error: {}", e),
-                };
-            }
+        // Reuse warm watched project session when running inside MCP server;
+        // fall back to a one-shot IndexManager otherwise.
+        let search_res = if let Some(ref sessions) = self.sessions {
+            sessions.search_context(project_path, &query).await
+        } else {
+            let manager = match IndexManager::new(self.config.clone(), project_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    error!("Failed to create IndexManager: {}", e);
+                    return ToolResult {
+                        text: format!("Error: {}", e),
+                    };
+                }
+            };
+            manager.search_context(&query).await
         };
 
-        match manager.search_context(&query).await {
+        match search_res {
             Ok(result) => ToolResult { text: result },
             Err(e) => {
                 error!("Search failed: {}", e);
