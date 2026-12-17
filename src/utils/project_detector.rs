@@ -1,8 +1,10 @@
 //! Project root detection utilities
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use serde::Serialize;
 
@@ -189,17 +191,96 @@ pub struct WorkspaceReport {
     pub git: Option<GitMeta>,
 }
 
-/// Servers older than the workspace fields reject unknown JSON fields with
-/// 400; once that is seen the fields are dropped for the rest of the process
-/// and the request is retried without them.
+/// Per-server capability flags learned via graceful 400 unknown-field fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerApiCaps {
+    /// Whether the server accepts `project_name` and `git` workspace metadata fields.
+    pub supports_workspace_meta: bool,
+    /// Whether the server accepts v2 search filter fields (`path_prefix`, `exclude_paths`).
+    pub supports_search_v2: bool,
+}
+
+impl Default for ServerApiCaps {
+    fn default() -> Self {
+        Self {
+            supports_workspace_meta: true,
+            supports_search_v2: true,
+        }
+    }
+}
+
+/// Legacy process-wide fallback flag retained for compatibility with callers
+/// that do not supply a `base_url`.
 static LEGACY_SERVER: AtomicBool = AtomicBool::new(false);
 
+fn server_caps_store() -> &'static RwLock<HashMap<String, ServerApiCaps>> {
+    static CAPS: OnceLock<RwLock<HashMap<String, ServerApiCaps>>> = OnceLock::new();
+    CAPS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn normalize_server_key(base_url: &str) -> &str {
+    base_url.trim().trim_end_matches('/')
+}
+
+/// Query cached capability flags for `base_url` (defaults to all supported).
+pub fn server_caps(base_url: &str) -> ServerApiCaps {
+    let key = normalize_server_key(base_url);
+    if !key.is_empty() {
+        if let Ok(map) = server_caps_store().read() {
+            if let Some(caps) = map.get(key) {
+                return *caps;
+            }
+        }
+    }
+    let mut caps = ServerApiCaps::default();
+    if LEGACY_SERVER.load(Ordering::Relaxed) {
+        caps.supports_workspace_meta = false;
+    }
+    caps
+}
+
+/// Record that `base_url` rejected v2 search filter fields (`path_prefix` /
+/// `exclude_paths`) while keeping workspace metadata enabled.
+pub fn note_search_v2_unsupported(base_url: &str) {
+    let key = normalize_server_key(base_url);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = server_caps_store().write() {
+        let entry = map.entry(key.to_string()).or_default();
+        entry.supports_search_v2 = false;
+    }
+}
+
+/// Record that `base_url` predates `project_name` / `git` workspace fields.
+pub fn note_workspace_meta_unsupported(base_url: &str) {
+    let key = normalize_server_key(base_url);
+    if key.is_empty() {
+        LEGACY_SERVER.store(true, Ordering::Relaxed);
+        return;
+    }
+    if let Ok(mut map) = server_caps_store().write() {
+        let entry = map.entry(key.to_string()).or_default();
+        entry.supports_workspace_meta = false;
+    }
+}
+
+/// Legacy compatibility helper: marks workspace metadata unsupported globally.
 pub fn note_legacy_server() {
     LEGACY_SERVER.store(true, Ordering::Relaxed);
 }
 
 pub fn is_unknown_field_rejection(status: u16, body: &str) -> bool {
     status == 400 && body.contains("unknown field")
+}
+
+/// Compute what a request from `project_root` reports about its workspace for
+/// a specific server `base_url`.
+pub fn workspace_report_for(base_url: &str, project_root: &Path) -> WorkspaceReport {
+    if !server_caps(base_url).supports_workspace_meta {
+        return WorkspaceReport::default();
+    }
+    compute_workspace_report(project_root)
 }
 
 /// Compute what a request from `project_root` reports about its workspace.
@@ -210,6 +291,10 @@ pub fn workspace_report(project_root: &Path) -> WorkspaceReport {
     if LEGACY_SERVER.load(Ordering::Relaxed) {
         return WorkspaceReport::default();
     }
+    compute_workspace_report(project_root)
+}
+
+fn compute_workspace_report(project_root: &Path) -> WorkspaceReport {
     let folder = project_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

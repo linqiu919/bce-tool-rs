@@ -1,6 +1,6 @@
 {
   "name": "bce-tool",
-  "version": "0.0.7",
+  "version": "0.0.11",
   "private": true,
   "description": "MCP server for codebase indexing, semantic search, and prompt enhancement",
   "repository": {

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::http_logger::{self, HttpRequestLog, HttpResponseLog};
 use crate::utils::project_detector::{
-    is_unknown_field_rejection, note_legacy_server, workspace_report, GitMeta,
+    is_unknown_field_rejection, note_workspace_meta_unsupported, workspace_report_for, GitMeta,
 };
 use crate::USER_AGENT;
 
@@ -132,7 +132,9 @@ pub async fn call_new_endpoint(
     project_root: Option<&Path>,
 ) -> Result<String> {
     let chat_history = parse_chat_history(conversation_history);
-    let ws = project_root.map(workspace_report).unwrap_or_default();
+    let ws = project_root
+        .map(|p| workspace_report_for(&config.base_url, p))
+        .unwrap_or_default();
 
     let mut payload = PromptEnhancerRequestNew {
         nodes: vec![PromptNode {
@@ -210,7 +212,7 @@ pub async fn call_new_endpoint(
                     && (payload.git.is_some() || payload.project_name.is_some())
                     && is_unknown_field_rejection(status.as_u16(), &body_text)
                 {
-                    note_legacy_server();
+                    note_workspace_meta_unsupported(&config.base_url);
                     payload.project_name = None;
                     payload.git = None;
                     continue;

@@ -50,7 +50,7 @@ English · [简体中文](README-zh-CN.md)
 **MCP & CLI versatility**
 
 - **Full MCP stdio server** – JSON-RPC 2.0 with handshake negotiation up to `2025-11-25` and automatic line-delimited / LSP `Content-Length` framing detection.
-- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process), `--enhance-prompt`, or `--index-only`.
+- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, or `--index-only`.
 - **Multi-backend prompt enhancer** – Supports BCE/Augment, Claude, OpenAI, Gemini, and Codex endpoints, with an optional bilingual local Web UI (`--no-webbrowser-enhance-prompt` for terminal-only flows).
 
 ## Overview
@@ -86,7 +86,7 @@ sequenceDiagram
 1. **First retrieval**: scans the workspace with hierarchical ignore rules, probes `/blobs/missing` for large diffs, uploads missing chunks via AIMD, stores the returned `checkpoint_id`, and lazily starts the OS file watcher.
 2. **While you edit**: file changes are debounced (500 ms trailing / 2 s max), verified via `fs::metadata`, deduplicated by content hash, uploaded in the background, and committed to the server snapshot via `POST /checkpoint-blobs`.
 3. **Subsequent retrievals**: flush any sub-500 ms pending paths (0 ms when quiet) and send only the checkpoint delta — skipping full-tree disk scans and letting the server take its O(1) archive fast path.
-4. **Backward compatibility**: automatically falls back when connected to older servers without `/checkpoint-blobs`, `/blobs/missing`, or workspace metadata fields.
+4. **Backward compatibility**: tiered per-host fallback when connected to older servers — strips optional search filters first while preserving workspace metadata, and gracefully disables `/checkpoint-blobs`, `/blobs/missing`, or workspace metadata fields when unsupported.
 
 > [!TIP]
 > Set `BCE_HTTP_LOG=1` to record full HTTP request/response diagnostics under `.bce-tool/` when debugging server integration or sync behavior.
@@ -102,6 +102,10 @@ npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_
 # One-shot codebase search (no resident MCP server — great for scripts & Agent Skills)
 npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_token \
   --search "Where is authentication implemented?"
+
+# Query a hosted cloud project directly without cloning (also works with restricted bcek_ tokens)
+npx -y bce-tool --base-url https://your-bce-server.example.com --token bcek_your_token \
+  --project-id mp_your_project_id --search "Where is authentication implemented?"
 ```
 
 ### Build from source
@@ -247,7 +251,11 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--base-url` | — | API base URL (`http://` is preserved; `https://` is added when scheme is omitted). Optional only for one-shot `--enhance-prompt` with third-party endpoints |
 | `--token` | — | Authentication token (`bce_...`). Optional only for one-shot `--enhance-prompt` with third-party endpoints |
 | `--transport` | `auto` | MCP framing mode: `auto`, `lsp`, or `line` |
-| `--search <query>` | — | One-shot search mode: index current directory, print retrieval to stdout, exit |
+| `--search <query>` | — | One-shot search mode: index current directory (or query `--project-id`), print retrieval to stdout, exit |
+| `--project-id <id>` | — | Cloud managed project ID for `--search` mode (skips local indexing & Git checks; works with `bcek_` tokens) |
+| `--max-tokens <n>` | `0` | Optional output token budget for `--search` mode (`0` uses server default, capped by account settings) |
+| `--path-prefix <dir>` | — | Restrict `--search` retrieval to a relative directory or file prefix (e.g. `internal/httpapi`) |
+| `--exclude-path <path>` | — | Exclude a relative file or directory from `--search` results (repeatable, up to 100 entries) |
 | `--index-only` | `false` | Index current directory and exit (no MCP server) |
 | `--enhance-prompt <text>` | — | One-shot prompt enhancement to stdout, then exit |
 | `--allow-non-git` | `false` | Allow indexing/searching directories outside a Git repository |

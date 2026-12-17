@@ -26,8 +26,9 @@ use crate::http_logger::{self, HttpRequestLog, HttpResponseLog};
 use crate::strategy::{AdaptiveStrategy, ErrorType};
 use crate::utils::path_normalizer::{normalize_path, normalize_relative_path, RuntimeEnv};
 use crate::utils::project_detector::{
-    get_index_file_path, is_inside_git_repo, is_unknown_field_rejection, note_legacy_server,
-    workspace_report, GitMeta,
+    get_index_file_path, is_inside_git_repo, is_unknown_field_rejection,
+    note_search_v2_unsupported, note_workspace_meta_unsupported, server_caps, workspace_report_for,
+    GitMeta,
 };
 use crate::USER_AGENT;
 
@@ -416,11 +417,116 @@ struct BatchUploadResult {
     success: bool,
 }
 
+/// Maximum number of `exclude_paths` entries accepted in a single search request.
+pub const MAX_EXCLUDE_PATHS: usize = 100;
+
+/// Optional search parameters shared by MCP `search_context` and CLI `--search`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Cloud managed project ID (when set, searches hosted snapshot without local indexing).
+    pub project_id: Option<String>,
+    /// Output token budget mapped to `max_output_length` (0 or None = server default).
+    pub max_tokens: Option<u32>,
+    /// Optional logical relative path prefix filter (normalized, no `..`).
+    pub path_prefix: Option<String>,
+    /// Optional excluded logical relative paths (normalized, deduplicated, sorted, max 100).
+    pub exclude_paths: Vec<String>,
+}
+
+/// Normalize a logical relative filter path (`\` -> `/`, strip leading `./` and
+/// leading/trailing `/`, reject any `..` path segment). Returns `Ok(None)` for
+/// empty / root-only inputs such as `""`, `"."`, or `"/"`.
+pub fn normalize_filter_path(raw: &str) -> Result<Option<String>> {
+    let normalized = raw.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(anyhow!(
+                "Invalid filter path '{}': '..' path segment is not allowed",
+                raw
+            ));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
+}
+
+impl SearchOptions {
+    /// Validate and normalize raw MCP / CLI search options.
+    pub fn from_raw(
+        project_id: Option<String>,
+        max_tokens: Option<u32>,
+        path_prefix: Option<String>,
+        exclude_paths: Vec<String>,
+    ) -> Result<Self> {
+        let project_id = match project_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(anyhow!("project_id cannot be empty"));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+
+        let path_prefix = match path_prefix {
+            Some(raw) => normalize_filter_path(&raw)?,
+            None => None,
+        };
+
+        if exclude_paths.len() > MAX_EXCLUDE_PATHS {
+            return Err(anyhow!(
+                "Too many exclude_paths: {} exceeds maximum of {}",
+                exclude_paths.len(),
+                MAX_EXCLUDE_PATHS
+            ));
+        }
+
+        let mut cleaned_excludes = Vec::with_capacity(exclude_paths.len());
+        for raw in exclude_paths {
+            if let Some(p) = normalize_filter_path(&raw)? {
+                cleaned_excludes.push(p);
+            }
+        }
+        cleaned_excludes.sort_unstable();
+        cleaned_excludes.dedup();
+        if cleaned_excludes.len() > MAX_EXCLUDE_PATHS {
+            return Err(anyhow!(
+                "Too many exclude_paths: {} exceeds maximum of {}",
+                cleaned_excludes.len(),
+                MAX_EXCLUDE_PATHS
+            ));
+        }
+
+        Ok(Self {
+            project_id,
+            max_tokens,
+            path_prefix,
+            exclude_paths: cleaned_excludes,
+        })
+    }
+
+    pub(crate) fn max_output_length(&self) -> i32 {
+        self.max_tokens
+            .map(|n| n.min(i32::MAX as u32) as i32)
+            .unwrap_or(0)
+    }
+}
+
 /// Search request payload
 #[derive(Debug, Serialize)]
 struct SearchRequest {
     information_request: String,
-    blobs: BlobsPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blobs: Option<BlobsPayload>,
     dialog: Vec<serde_json::Value>,
     max_output_length: i32,
     disable_codebase_retrieval: bool,
@@ -432,6 +538,15 @@ struct SearchRequest {
     project_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     git: Option<GitMeta>,
+    /// BCE extension: managed cloud project ID (mutually exclusive with blobs/project_name/git).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    /// BCE v2 extension: optional logical path prefix filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_prefix: Option<String>,
+    /// BCE v2 extension: optional excluded logical paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -730,7 +845,7 @@ impl IndexManager {
         }
 
         let url = format!("{}/checkpoint-blobs", self.base_url);
-        let ws = workspace_report(&self.project_root);
+        let ws = workspace_report_for(&self.base_url, &self.project_root);
         let mut payload = initial_payload;
 
         // At most two rounds: the second only when the server returns 410 Gone
@@ -883,6 +998,7 @@ impl IndexManager {
         &self,
         query: &str,
         initial_index: &IndexData,
+        options: &SearchOptions,
     ) -> Result<(String, Option<IndexData>)> {
         let mut healed = false;
         let mut refreshed_index: Option<IndexData> = None;
@@ -912,7 +1028,7 @@ impl IndexManager {
                 );
             }
 
-            let search_response = match self.execute_search_once(query, payload).await? {
+            let search_response = match self.execute_search_once(query, payload, options).await? {
                 SearchAttempt::Ok(resp) => resp,
                 SearchAttempt::CheckpointGone => {
                     warn!("Server rejected checkpoint (410 Gone); falling back to full manifest");
@@ -922,7 +1038,10 @@ impl IndexManager {
                         added_blobs: current_blobs.clone(),
                         deleted_blobs: Vec::new(),
                     };
-                    match self.execute_search_once(query, full_payload).await? {
+                    match self
+                        .execute_search_once(query, full_payload, options)
+                        .await?
+                    {
                         SearchAttempt::Ok(resp) => resp,
                         SearchAttempt::CheckpointGone => {
                             return Err(anyhow!(
@@ -1515,7 +1634,7 @@ impl IndexManager {
         }
 
         let url = format!("{}/batch-upload", base_url);
-        let ws = workspace_report(project_root);
+        let ws = workspace_report_for(base_url, project_root);
         let mut request = BatchUploadRequest {
             blobs: blobs.to_vec(),
             project_name: ws.project_name,
@@ -1629,7 +1748,7 @@ impl IndexManager {
                         }
                         if legacy && attempt < max_retries - 1 {
                             warn!("Server predates workspace fields; retrying upload without them");
-                            note_legacy_server();
+                            note_workspace_meta_unsupported(base_url);
                             request.project_name = None;
                             request.git = None;
                             continue;
@@ -2198,30 +2317,80 @@ impl IndexManager {
         }
     }
 
-    /// Retrieval request for the current workspace state.
-    fn search_request(&self, query: &str, blobs: BlobsPayload) -> SearchRequest {
-        let ws = workspace_report(&self.project_root);
+    /// Retrieval request for the current local workspace state.
+    fn search_request(
+        &self,
+        query: &str,
+        blobs: BlobsPayload,
+        options: &SearchOptions,
+    ) -> SearchRequest {
+        let caps = server_caps(&self.base_url);
+        let ws = workspace_report_for(&self.base_url, &self.project_root);
+        let (path_prefix, exclude_paths) = if caps.supports_search_v2 {
+            (
+                options.path_prefix.clone(),
+                (!options.exclude_paths.is_empty()).then(|| options.exclude_paths.clone()),
+            )
+        } else {
+            (None, None)
+        };
         SearchRequest {
             information_request: query.to_string(),
-            blobs,
+            blobs: Some(blobs),
             dialog: Vec::new(),
-            max_output_length: 0,
+            max_output_length: options.max_output_length(),
             disable_codebase_retrieval: false,
             enable_commit_retrieval: false,
             project_name: ws.project_name,
             git: ws.git,
+            project_id: None,
+            path_prefix,
+            exclude_paths,
         }
     }
 
-    /// Execute one retrieval HTTP round (with legacy unknown-field fallback).
-    async fn execute_search_once(&self, query: &str, blobs: BlobsPayload) -> Result<SearchAttempt> {
-        let url = format!("{}/agents/codebase-retrieval", self.base_url);
-        let used_checkpoint = blobs.checkpoint_id.is_some();
-        let mut request = self.search_request(query, blobs);
+    /// Execute one retrieval HTTP round (with tiered unknown-field fallback).
+    async fn execute_search_once(
+        &self,
+        query: &str,
+        blobs: BlobsPayload,
+        options: &SearchOptions,
+    ) -> Result<SearchAttempt> {
+        let request = self.search_request(query, blobs, options);
+        Self::send_search_request(
+            &self.client,
+            &self.base_url,
+            &self.token,
+            self.retrieval_timeout_secs,
+            Some(&self.project_root),
+            request,
+        )
+        .await
+    }
 
-        // Two passes at most: the second only when the server rejected the
-        // workspace fields as unknown JSON (older build) — resend bare.
-        for attempt in 0..2 {
+    /// Shared retrieval HTTP sender with tiered 400 `unknown field` fallback:
+    /// 1) Strip v2 filter fields (`path_prefix`/`exclude_paths`) while keeping
+    ///    `project_name`/`git`/`max_output_length`/`project_id`.
+    /// 2) Only if still rejected as unknown field, strip `project_name`/`git`.
+    async fn send_search_request(
+        client: &Client,
+        base_url: &str,
+        token: &str,
+        retrieval_timeout_secs: u64,
+        project_root: Option<&Path>,
+        mut request: SearchRequest,
+    ) -> Result<SearchAttempt> {
+        let url = format!("{}/agents/codebase-retrieval", base_url);
+        let used_checkpoint = request
+            .blobs
+            .as_ref()
+            .is_some_and(|b| b.checkpoint_id.is_some());
+
+        // Three passes at most:
+        // attempt 0 -> initial request
+        // attempt 1 -> fallback without v2 search filters (or workspace meta)
+        // attempt 2 -> fallback without workspace meta (bare ACE request)
+        for attempt in 0..3 {
             let request_id = generate_request_id();
             let start_time = Instant::now();
 
@@ -2236,7 +2405,7 @@ impl IndexManager {
                         USER_AGENT,
                         &request_id,
                         get_session_id(),
-                        &self.token,
+                        token,
                     ),
                     body: request_body,
                 })
@@ -2244,15 +2413,14 @@ impl IndexManager {
                 None
             };
 
-            let response = self
-                .client
+            let response = client
                 .post(&url)
-                .timeout(Duration::from_secs(self.retrieval_timeout_secs))
+                .timeout(Duration::from_secs(retrieval_timeout_secs))
                 .header("Content-Type", "application/json")
                 .header("User-Agent", USER_AGENT)
                 .header("x-request-id", &request_id)
                 .header("x-request-session-id", get_session_id())
-                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Authorization", format!("Bearer {}", token))
                 .json(&request)
                 .send()
                 .await;
@@ -2277,7 +2445,7 @@ impl IndexManager {
                                 body: Some(text.clone()),
                             };
                             http_logger::log_request(
-                                Some(&self.project_root),
+                                project_root,
                                 req_log,
                                 Some(&response_log),
                                 duration_ms,
@@ -2287,15 +2455,21 @@ impl IndexManager {
                         if used_checkpoint && status == reqwest::StatusCode::GONE {
                             return Ok(SearchAttempt::CheckpointGone);
                         }
-                        if attempt == 0
-                            && (request.git.is_some() || request.project_name.is_some())
-                            && is_unknown_field_rejection(status.as_u16(), &text)
-                        {
-                            warn!("Server predates workspace fields; retrying search without them");
-                            note_legacy_server();
-                            request.project_name = None;
-                            request.git = None;
-                            continue;
+                        if attempt < 2 && is_unknown_field_rejection(status.as_u16(), &text) {
+                            if request.path_prefix.is_some() || request.exclude_paths.is_some() {
+                                warn!("Server rejected v2 search filter fields (path_prefix/exclude_paths); retrying without them");
+                                note_search_v2_unsupported(base_url);
+                                request.path_prefix = None;
+                                request.exclude_paths = None;
+                                continue;
+                            }
+                            if request.git.is_some() || request.project_name.is_some() {
+                                warn!("Server predates workspace fields; retrying search without them");
+                                note_workspace_meta_unsupported(base_url);
+                                request.project_name = None;
+                                request.git = None;
+                                continue;
+                            }
                         }
                         return Err(anyhow!("Search failed: {} - {}", status, text));
                     }
@@ -2308,7 +2482,7 @@ impl IndexManager {
                             body: Some(body_text.clone()),
                         };
                         http_logger::log_request(
-                            Some(&self.project_root),
+                            project_root,
                             req_log,
                             Some(&response_log),
                             duration_ms,
@@ -2323,7 +2497,7 @@ impl IndexManager {
                     let error_msg = e.to_string();
                     if let Some(ref req_log) = http_request_log {
                         http_logger::log_request(
-                            Some(&self.project_root),
+                            project_root,
                             req_log,
                             None,
                             duration_ms,
@@ -2335,6 +2509,78 @@ impl IndexManager {
             }
         }
         Err(anyhow!("Search failed: retries exhausted"))
+    }
+
+    /// Search a cloud managed project directly by `project_id` without scanning
+    /// any local directory or touching `.bce-tool/`.
+    pub async fn search_cloud_project(
+        config: &Config,
+        project_id: &str,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<String> {
+        let project_id = project_id.trim();
+        if project_id.is_empty() {
+            return Err(anyhow!("project_id cannot be empty"));
+        }
+
+        info!("Searching cloud project '{}': {}", project_id, query);
+        let client = Client::builder()
+            .timeout(Duration::from_secs(config.retrieval_timeout_secs.max(30)))
+            .build()?;
+
+        let caps = server_caps(&config.base_url);
+        let (path_prefix, exclude_paths) = if caps.supports_search_v2 {
+            (
+                options.path_prefix.clone(),
+                (!options.exclude_paths.is_empty()).then(|| options.exclude_paths.clone()),
+            )
+        } else {
+            (None, None)
+        };
+
+        let request = SearchRequest {
+            information_request: query.to_string(),
+            blobs: None,
+            dialog: Vec::new(),
+            max_output_length: options.max_output_length(),
+            disable_codebase_retrieval: false,
+            enable_commit_retrieval: false,
+            project_name: None,
+            git: None,
+            project_id: Some(project_id.to_string()),
+            path_prefix,
+            exclude_paths,
+        };
+
+        let search_response = match Self::send_search_request(
+            &client,
+            &config.base_url,
+            &config.token,
+            config.retrieval_timeout_secs,
+            None,
+            request,
+        )
+        .await?
+        {
+            SearchAttempt::Ok(resp) => resp,
+            SearchAttempt::CheckpointGone => {
+                return Err(anyhow!("Search failed: unexpected 410 Gone for cloud project"));
+            }
+        };
+
+        let text = match search_response.formatted_retrieval {
+            Some(result) if !result.is_empty() => {
+                info!("Cloud search complete");
+                result
+            }
+            _ => {
+                info!("No relevant code found");
+                "No relevant code context found for your query.".to_string()
+            }
+        };
+
+        Ok(text)
     }
 
     /// Re-upload blobs reported missing by the server so stale local
@@ -2386,8 +2632,18 @@ impl IndexManager {
         Ok(())
     }
 
-    /// Search code context
+    /// Search code context with default options
     pub async fn search_context(&self, query: &str) -> Result<String> {
+        self.search_context_with_options(query, &SearchOptions::default())
+            .await
+    }
+
+    /// Search code context with explicit retrieval options
+    pub async fn search_context_with_options(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<String> {
         info!("Starting search: {}", query);
 
         // Auto-index first
@@ -2403,7 +2659,7 @@ impl IndexManager {
         }
 
         let index_data = self.load_index();
-        let (text, _) = self.search_with_index(query, &index_data).await?;
+        let (text, _) = self.search_with_index(query, &index_data, options).await?;
         Ok(text)
     }
 }

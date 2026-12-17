@@ -22,7 +22,7 @@ use crate::index::manager::{
     is_hard_skipped_relative_path, is_skipped_dir, HierarchicalIgnore, ProcessedFile,
     ProcessedResult,
 };
-use crate::index::{Blob, IndexData, IndexManager, MAX_PROJECT_BYTES};
+use crate::index::{Blob, IndexData, IndexManager, SearchOptions, MAX_PROJECT_BYTES};
 use crate::utils::path_normalizer::{normalize_path, normalize_relative_path, RuntimeEnv};
 
 /// Trailing debounce window before background sync flushes dirty paths.
@@ -390,7 +390,11 @@ impl SessionInner {
     }
 
     /// Execute `search_context` using the warm session and incremental sync.
-    async fn search_context(self: &Arc<Self>, query: &str) -> Result<String> {
+    async fn search_context_with_options(
+        self: &Arc<Self>,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<String> {
         info!("Starting search (session): {}", query);
 
         let index_snapshot = {
@@ -418,7 +422,7 @@ impl SessionInner {
         // Run retrieval outside `sync_lock` so watcher events keep queuing freely.
         let (result, healed_index) = self
             .manager
-            .search_with_index(query, index_snapshot.as_ref())
+            .search_with_index(query, index_snapshot.as_ref(), options)
             .await?;
 
         if let Some(updated) = healed_index {
@@ -638,7 +642,21 @@ impl ProjectSessionManager {
 
     /// Execute `search_context` for `project_root` using its warm watched session.
     pub async fn search_context(&self, project_root: PathBuf, query: &str) -> Result<String> {
+        self.search_context_with_options(project_root, query, &SearchOptions::default())
+            .await
+    }
+
+    /// Execute `search_context` with explicit retrieval options for `project_root`.
+    pub async fn search_context_with_options(
+        &self,
+        project_root: PathBuf,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<String> {
         let session = self.get_or_create(project_root).await?;
-        session.inner.search_context(query).await
+        session
+            .inner
+            .search_context_with_options(query, options)
+            .await
     }
 }

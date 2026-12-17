@@ -16,4 +16,4 @@ pub const USER_AGENT: &str = "augment.cli/0.17.0";
 // Re-export commonly used types
 pub use config::{get_upload_strategy, CliOverrides, Config, UploadStrategy};
 pub use enhancer::PromptEnhancer;
-pub use index::{Blob, IndexManager, IndexResult, IndexStats};
+pub use index::{Blob, IndexManager, IndexResult, IndexStats, SearchOptions};

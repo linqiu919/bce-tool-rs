@@ -50,7 +50,7 @@
 **多形态接入**
 
 - **完整 MCP 协议** – 基于 stdio 的 JSON-RPC 2.0，握手版本协商至 `2025-11-25`，自动检测行分隔 JSON 与 LSP `Content-Length` 帧格式。
-- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill）、`--enhance-prompt` 与 `--index-only`。
+- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt` 与 `--index-only`。
 - **多端点提示词增强** – 支持 BCE / Augment、Claude、OpenAI、Gemini、Codex，内置中英双语本地 Web UI（加 `--no-webbrowser-enhance-prompt` 可纯终端直出）。
 
 ## 概览
@@ -86,7 +86,7 @@ sequenceDiagram
 1. **首次检索**：按层级忽略规则扫描工作区，批量改动先探 `/blobs/missing`，再以 AIMD 上传差异分块，记录服务端返回的 `checkpoint_id` 并懒启动文件监听。
 2. **后台实时同步**：文件保存或删除经 500 ms 尾防抖（连续写入最长 2 s）合并，统一 `fs::metadata` 验真、按内容 Hash 去重，在后台完成增量上传并调用 `POST /checkpoint-blobs` 推进快照。
 3. **热检索零扫盘**：后续 `search_context` 仅短 flush 尚未到期的极小脏队列（无改动时 0 ms），直接以最新 `checkpoint_id` 与空差量发检索，命中服务端 O(1) 归档快路径。
-4. **旧服务端兼容**：连向不含 `/checkpoint-blobs`、`/blobs/missing` 或新扩展字段的旧服务端时，自动平滑降级，零配置报错。
+4. **旧服务端兼容**：按服务端地址分级降级——遇旧版拒收新过滤字段时先仅剥离过滤参数并保留工作区元数据，仅在仍不兼容时再降级关闭工作区元数据或 `/checkpoint-blobs`、`/blobs/missing`。
 
 > [!TIP]
 > 排查接入或同步行为时，可设置 `BCE_HTTP_LOG=1`，客户端会将完整 HTTP 请求与响应日志写入 `.bce-tool/` 目录。
@@ -102,6 +102,10 @@ npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_
 # 一次性代码检索模式（无常驻进程，适合脚本与 Agent Skill）
 npx -y bce-tool --base-url https://your-bce-server.example.com --token bce_your_token \
   --search "用户认证逻辑在哪里实现？"
+
+# 免本地 clone 直接检索云端托管项目（兼容 bcek_ 受限令牌）
+npx -y bce-tool --base-url https://your-bce-server.example.com --token bcek_your_token \
+  --project-id mp_your_project_id --search "用户认证逻辑在哪里实现？"
 ```
 
 ### 从源码构建
@@ -247,7 +251,11 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--base-url` | — | 服务端 API 地址（显式 `http://` 原样保留，省略协议时自动补 `https://`）；第三方 `--enhance-prompt` 单次模式可选 |
 | `--token` | — | 认证令牌（`bce_...`）；第三方 `--enhance-prompt` 单次模式可选 |
 | `--transport` | `auto` | MCP 帧格式：`auto`、`lsp`、`line` |
-| `--search <query>` | — | 一次性检索模式：索引当前目录，输出结果到 stdout 后退出 |
+| `--search <query>` | — | 一次性检索模式：索引当前目录（或指定 `--project-id` 查云端项目），输出结果到 stdout 后退出 |
+| `--project-id <id>` | — | `--search` 模式指定云端托管项目 ID（跳过本地扫盘与 Git 检查，兼容 `bcek_` 受限令牌） |
+| `--max-tokens <n>` | `0` | `--search` 模式可选输出 Token 预算（`0` 使用服务端默认，受账户上限约束） |
+| `--path-prefix <dir>` | — | `--search` 模式将检索范围限定到指定相对目录或文件前缀（如 `internal/httpapi`） |
+| `--exclude-path <path>` | — | `--search` 模式排除已读文件或目录（可重复传入，最多 100 条） |
 | `--index-only` | `false` | 仅索引当前目录并退出（不启 MCP 服务） |
 | `--enhance-prompt <text>` | — | 一次性增强提示词输出到 stdout 后退出 |
 | `--allow-non-git` | `false` | 允许对非 Git 仓库目录执行索引/检索/增强 |

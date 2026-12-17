@@ -2,7 +2,7 @@
 
 use bce_tool::config::{Config, ConfigOptions};
 use bce_tool::enhancer::prompt_enhancer::{get_enhancer_endpoint, PromptEnhancer};
-use bce_tool::index::IndexManager;
+use bce_tool::index::{IndexManager, SearchOptions};
 use bce_tool::mcp::{McpServer, TransportMode};
 use bce_tool::service::get_third_party_config;
 use anyhow::{anyhow, Result};
@@ -85,6 +85,22 @@ struct Args {
     /// (no MCP server)
     #[arg(long)]
     search: Option<String>,
+
+    /// Cloud managed project ID for --search mode (skips local indexing)
+    #[arg(long)]
+    project_id: Option<String>,
+
+    /// Optional output token budget for --search mode (0 = server default)
+    #[arg(long)]
+    max_tokens: Option<u32>,
+
+    /// Optional relative file or directory path prefix filter for --search mode
+    #[arg(long)]
+    path_prefix: Option<String>,
+
+    /// Optional relative file or directory path to exclude in --search mode (repeatable, max 100)
+    #[arg(long = "exclude-path")]
+    exclude_paths: Vec<String>,
 
     /// Enhance a prompt and output the result to stdout, then exit
     #[arg(long)]
@@ -248,14 +264,29 @@ async fn main() -> Result<()> {
         }
     }
 
-    // One-shot search mode: index current directory, search, print result to stdout, then exit
+    // One-shot search mode: index current directory (or query cloud project_id),
+    // search, print result to stdout, then exit
     if let Some(ref query) = args.search {
-        info!("Search mode: searching current directory");
-        let project_root = env::current_dir()?;
-        info!("Project root: {:?}", project_root);
+        let options = SearchOptions::from_raw(
+            args.project_id.clone(),
+            args.max_tokens,
+            args.path_prefix.clone(),
+            args.exclude_paths.clone(),
+        )?;
 
-        let manager = IndexManager::new(config, project_root)?;
-        match manager.search_context(query).await {
+        let result = if let Some(ref project_id) = options.project_id {
+            info!("Search mode: searching cloud project {}", project_id);
+            IndexManager::search_cloud_project(&config, project_id, query, &options).await
+        } else {
+            info!("Search mode: searching current directory");
+            let project_root = env::current_dir()?;
+            info!("Project root: {:?}", project_root);
+
+            let manager = IndexManager::new(config, project_root)?;
+            manager.search_context_with_options(query, &options).await
+        };
+
+        match result {
             Ok(result) => {
                 // Only the search result goes to stdout (logs go to stderr),
                 // so the output can be consumed directly by scripts / skills
