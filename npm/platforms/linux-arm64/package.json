@@ -1,6 +1,6 @@
 {
   "name": "@bce-tool/linux-arm64",
-  "version": "0.0.11",
+  "version": "0.0.12",
   "description": "Platform-specific binary for bce-tool (Linux ARM64)",
   "license": "GPL-3.0-only OR LicenseRef-Commercial",
   "repository": {

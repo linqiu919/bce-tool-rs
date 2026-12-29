@@ -156,7 +156,7 @@ fn test_config_new_for_third_party_enhancer() {
 fn test_upload_strategy_small_project() {
     let strategy = get_upload_strategy(50);
     assert_eq!(strategy.batch_size, 10);
-    assert_eq!(strategy.concurrency, 1);
+    assert_eq!(strategy.concurrency, 2);
     assert_eq!(strategy.timeout_ms, 30000);
     assert_eq!(strategy.scale_name, "小型");
 }

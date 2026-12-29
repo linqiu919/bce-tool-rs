@@ -122,10 +122,10 @@ impl Config {
 /// Get adaptive upload strategy based on blob count
 pub fn get_upload_strategy(blob_count: usize) -> UploadStrategy {
     if blob_count < 100 {
-        // Small project: conservative settings
+        // Small project: small batches, two at a time
         UploadStrategy {
             batch_size: 10,
-            concurrency: 1,
+            concurrency: 2,
             timeout_ms: 30000,
             scale_name: "小型",
         }
