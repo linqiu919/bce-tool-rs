@@ -1,11 +1,11 @@
 //! bce-tool - MCP server for codebase indexing and semantic search
 
+use anyhow::{anyhow, Result};
 use bce_tool::config::{Config, ConfigOptions};
 use bce_tool::enhancer::prompt_enhancer::{get_enhancer_endpoint, PromptEnhancer};
 use bce_tool::index::{IndexManager, SearchOptions};
 use bce_tool::mcp::{McpServer, TransportMode};
 use bce_tool::service::get_third_party_config;
-use anyhow::{anyhow, Result};
 use clap::{Parser, ValueEnum};
 use std::env;
 use tracing::{error, info, warn};

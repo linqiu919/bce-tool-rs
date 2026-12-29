@@ -2565,7 +2565,9 @@ impl IndexManager {
         {
             SearchAttempt::Ok(resp) => resp,
             SearchAttempt::CheckpointGone => {
-                return Err(anyhow!("Search failed: unexpected 410 Gone for cloud project"));
+                return Err(anyhow!(
+                    "Search failed: unexpected 410 Gone for cloud project"
+                ));
             }
         };
 
