@@ -20,8 +20,12 @@ const COOLDOWN_REQUESTS: usize = 5;
 const DOWNGRADE_SUCCESS_THRESHOLD: f64 = 0.70;
 /// Success rate threshold for upgrade
 const UPGRADE_SUCCESS_THRESHOLD: f64 = 0.95;
-/// Warmup request count
-const WARMUP_REQUESTS: usize = 5;
+/// Concurrency during warmup
+const WARMUP_CONCURRENCY: usize = 2;
+/// Successful requests that end the warmup
+const WARMUP_REQUESTS: usize = 2;
+/// Requests needed before the warmup counts as failed
+const WARMUP_FAILURE_REQUESTS: usize = 5;
 /// Warmup success threshold
 const WARMUP_SUCCESS_THRESHOLD: f64 = 0.90;
 /// Maximum warmup requests before forced exit
@@ -87,7 +91,7 @@ impl AdaptiveStrategy {
 
         let initial_concurrency = if adaptive_enabled && cli_overrides.upload_concurrency.is_none()
         {
-            MIN_CONCURRENCY
+            WARMUP_CONCURRENCY.min(target_concurrency)
         } else {
             target_concurrency
         };
@@ -199,7 +203,8 @@ impl AdaptiveStrategy {
             return StrategyAdjustment::NoChange;
         }
 
-        if self.metrics.sample_count() == 0 {
+        // 5xx answers leave no sample
+        if self.metrics.sample_count() < WARMUP_REQUESTS {
             return StrategyAdjustment::NoChange;
         }
 
@@ -221,12 +226,16 @@ impl AdaptiveStrategy {
             return StrategyAdjustment::Upgrade;
         }
 
-        if success_rate < DOWNGRADE_SUCCESS_THRESHOLD {
+        if self.warmup_request_count >= WARMUP_FAILURE_REQUESTS
+            && success_rate < DOWNGRADE_SUCCESS_THRESHOLD
+        {
             info!(
-                "Warmup failed: keeping concurrency=1 (success_rate={:.1}%)",
+                "Warmup failed: falling back to concurrency {} (success_rate={:.1}%)",
+                MIN_CONCURRENCY,
                 success_rate * 100.0
             );
             self.warmup_state = WarmupState::Completed;
+            self.concurrency = MIN_CONCURRENCY;
             return StrategyAdjustment::NoChange;
         }
 
@@ -359,7 +368,7 @@ mod tests {
     #[test]
     fn test_new_with_adaptive_enabled() {
         let strategy = AdaptiveStrategy::new(100, default_overrides(), true);
-        assert_eq!(strategy.concurrency(), MIN_CONCURRENCY);
+        assert_eq!(strategy.concurrency(), WARMUP_CONCURRENCY);
         assert!(strategy.adaptive_enabled);
     }
 
@@ -392,8 +401,8 @@ mod tests {
 
     #[test]
     fn test_warmup_success_jumps_to_target() {
-        let mut strategy = AdaptiveStrategy::new(100, default_overrides(), true);
-        assert_eq!(strategy.concurrency(), MIN_CONCURRENCY);
+        let mut strategy = AdaptiveStrategy::new(1000, default_overrides(), true);
+        assert_eq!(strategy.concurrency(), WARMUP_CONCURRENCY);
 
         for _ in 0..WARMUP_REQUESTS {
             let adjustment = strategy.record_outcome(true, 1000, None);
@@ -402,15 +411,18 @@ mod tests {
             }
         }
 
-        assert!(strategy.concurrency() > MIN_CONCURRENCY);
+        assert_eq!(
+            strategy.concurrency(),
+            get_upload_strategy(1000).concurrency
+        );
     }
 
     #[test]
-    fn test_warmup_failure_stays_at_min() {
+    fn test_warmup_failure_drops_to_min() {
         let mut strategy = AdaptiveStrategy::new(100, default_overrides(), true);
 
         for i in 0..MAX_WARMUP_REQUESTS {
-            let success = i < 2;
+            let success = i == 1;
             strategy.record_outcome(
                 success,
                 1000,

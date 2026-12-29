@@ -286,13 +286,13 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 
 Uploads dynamically adjust concurrency (`1–8`) and timeout (`15s–180s`) using an AIMD controller backed by EWMA latency (`α = 0.2`) and a 20-request sliding success window:
 
-1. **Warmup**: starts at concurrency `1` and jumps to the scale target once initial batches succeed.
+1. **Warmup**: starts at concurrency `2` and jumps to the scale target once the first two batches succeed; falls back to `1` when most of the first batches fail.
 2. **Additive increase**: success rate `> 95%` and healthy latency → `concurrency + 1`.
 3. **Multiplicative decrease**: success rate `< 70%`, `429` rate limit, or high latency → halves concurrency and raises timeout by `50%`.
 
 | Project scale | Blob count | Batch size | Target concurrency | Target timeout |
 | :--- | :--- | :---: | :---: | :---: |
-| Small | `< 100` | 10 | 1 | 30 s |
+| Small | `< 100` | 10 | 2 | 30 s |
 | Medium | `100–499` | 30 | 2 | 45 s |
 | Large | `500–1999` | 50 | 3 | 60 s |
 | Extra Large | `2000+` | 70 | 4 | 90 s |
