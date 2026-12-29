@@ -8,7 +8,7 @@
 
 使用 Rust 编写的代码库索引、语义检索与提示词增强客户端：原生文件实时监听、增量 checkpoint 同步，让 AI 编程助手零扫盘获取最新代码上下文。
 
-[![Rust](https://img.shields.io/badge/rust-1.90%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#概览) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#许可证与致谢) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
+[![Rust](https://img.shields.io/badge/rust-1.91%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#概览) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#许可证与致谢) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
 
 [English](README.md) · 简体中文
 
@@ -110,7 +110,7 @@ npx -y bce-tool --base-url https://your-bce-server.example.com --token bcek_your
 
 ### 从源码构建
 
-需要 **Rust 1.90+** 工具链：
+需要 **Rust 1.91+** 工具链：
 
 ```bash
 git clone https://github.com/linqiu919/bce-tool-rs.git

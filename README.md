@@ -8,7 +8,7 @@
 
 A Rust-powered codebase indexing, semantic search, and prompt enhancement client — native OS file watching, incremental checkpoint sync, and zero-scan hot retrievals for your AI coding assistant.
 
-[![Rust](https://img.shields.io/badge/rust-1.90%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#overview) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#license--attribution) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
+[![Rust](https://img.shields.io/badge/rust-1.91%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#overview) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#license--attribution) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
 
 English · [简体中文](README-zh-CN.md)
 
@@ -110,7 +110,7 @@ npx -y bce-tool --base-url https://your-bce-server.example.com --token bcek_your
 
 ### Build from source
 
-Requires **Rust 1.90+** (for `notify` and modern toolchain compatibility):
+Requires **Rust 1.91+** (for `notify` and modern toolchain compatibility):
 
 ```bash
 git clone https://github.com/linqiu919/bce-tool-rs.git

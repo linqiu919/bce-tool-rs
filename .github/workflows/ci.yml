@@ -141,10 +141,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust 1.90
+      - name: Setup Rust 1.91
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90"
+          toolchain: "1.91"
 
       - name: Check with minimum Rust version
         run: cargo check --all-targets
