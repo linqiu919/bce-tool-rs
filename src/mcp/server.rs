@@ -365,7 +365,7 @@ impl McpServer {
             },
             server_info: ServerInfo {
                 name: "bce-tool".to_string(),
-                version: "0.0.12".to_string(),
+                version: "0.0.13".to_string(),
             },
         };
 
