@@ -50,7 +50,7 @@
 **多形态接入**
 
 - **完整 MCP 协议** – 基于 stdio 的 JSON-RPC 2.0，握手版本协商至 `2025-11-25`，自动检测行分隔 JSON 与 LSP `Content-Length` 帧格式。
-- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt` 与 `--index-only`。
+- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt`、`--delete-branch` 与 `--index-only`。
 - **多端点提示词增强** – 支持 BCE / Augment、Claude、OpenAI、Gemini、Codex，内置中英双语本地 Web UI（加 `--no-webbrowser-enhance-prompt` 可纯终端直出）。
 
 ## 概览
@@ -213,6 +213,16 @@ startup_timeout_ms = 60000
 | `conversation_history` | `string` | 是 | 近期对话历史（`User: ...\nAssistant: ...`） |
 | `project_root_path` | `string` | 否 | 项目根目录绝对路径（默认当前工作目录） |
 
+### `delete_branch_index`
+
+删除一个已完成分支的 BCE 索引，释放存储空间。不影响本地文件、Git 分支和其他分支的索引。`main`、`dev`、`test`、`release` 等长期分支、默认分支、当前检出的分支、项目仅剩的一个分支和你在控制台设为受保护的项目会被拒绝，需要时请在控制台删除。需要个人令牌（`bce_`）和支持该接口的 BCE 服务端。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 会保留下来的项目目录的绝对路径 |
+| `name` | `string` | 是 | 控制台显示的项目名，一般是仓库文件夹名 |
+| `branch` | `string` | 是 | 要删除索引的分支全名 |
+
 <details>
 <summary><b>提示词增强多后端与第三方模型配置示例</b></summary>
 
@@ -256,6 +266,8 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--max-tokens <n>` | `0` | `--search` 模式可选输出 Token 预算（`0` 使用服务端默认，受账户上限约束） |
 | `--path-prefix <dir>` | — | `--search` 模式将检索范围限定到指定相对目录或文件前缀（如 `internal/httpapi`） |
 | `--exclude-path <path>` | — | `--search` 模式排除已读文件或目录（可重复传入，最多 100 条） |
+| `--delete-branch <branch>` | — | 删除该分支的 BCE 索引后退出（须同时指定 `--project-name`） |
+| `--project-name <name>` | — | `--delete-branch` 对应的项目名，与控制台显示的一致 |
 | `--index-only` | `false` | 仅索引当前目录并退出（不启 MCP 服务） |
 | `--enhance-prompt <text>` | — | 一次性增强提示词输出到 stdout 后退出 |
 | `--allow-non-git` | `false` | 允许对非 Git 仓库目录执行索引/检索/增强 |
@@ -311,7 +323,7 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 ```text
 bce-tool-rs/
 ├── src/
-│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --index-only）
+│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --delete-branch / --index-only）
 │   ├── lib.rs                     # 库导出与 USER_AGENT
 │   ├── config.rs                  # 配置、文本扩展名、默认排除规则与规模策略
 │   ├── http_logger.rs             # 可选 HTTP 请求/响应日志（BCE_HTTP_LOG）
@@ -329,7 +341,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # 增强提示词模板
 │   ├── service/                   # Augment、Claude、OpenAI、Gemini、Codex 适配
 │   ├── strategy/                  # AIMD 自适应并发与 EWMA 指标
-│   ├── tools/                     # search_context 与 enhance_prompt MCP 工具
+│   ├── tools/                     # search_context、enhance_prompt 与 delete_branch_index MCP 工具
 │   └── utils/                     # Git 分支/worktree 识别与 WSL 路径规范化
 └── tests/                         # 集成测试（460+ 单元测试与集成测试）
 ```

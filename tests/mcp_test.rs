@@ -122,6 +122,7 @@ fn test_tool_definition() {
             "type": "object",
             "properties": {}
         }),
+        annotations: None,
     };
 
     let json = serde_json::to_string(&tool).unwrap();
@@ -137,11 +138,13 @@ fn test_list_tools_result() {
                 name: "tool1".to_string(),
                 description: "First tool".to_string(),
                 input_schema: json!({}),
+                annotations: None,
             },
             Tool {
                 name: "tool2".to_string(),
                 description: "Second tool".to_string(),
                 input_schema: json!({}),
+                annotations: None,
             },
         ],
     };
