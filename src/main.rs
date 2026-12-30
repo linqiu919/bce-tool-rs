@@ -6,6 +6,7 @@ use bce_tool::enhancer::prompt_enhancer::{get_enhancer_endpoint, PromptEnhancer}
 use bce_tool::index::{IndexManager, SearchOptions};
 use bce_tool::mcp::{McpServer, TransportMode};
 use bce_tool::service::get_third_party_config;
+use bce_tool::tools::DeleteBranchIndexTool;
 use clap::{Parser, ValueEnum};
 use std::env;
 use tracing::{error, info, warn};
@@ -101,6 +102,15 @@ struct Args {
     /// Optional relative file or directory path to exclude in --search mode (repeatable, max 100)
     #[arg(long = "exclude-path")]
     exclude_paths: Vec<String>,
+
+    /// Delete the BCE index of this finished branch, then exit. Needs
+    /// --project-name; local files and Git branches are not touched
+    #[arg(long, requires = "project_name", conflicts_with_all = ["search", "index_only", "enhance_prompt"])]
+    delete_branch: Option<String>,
+
+    /// Project name for --delete-branch, as listed in the BCE console
+    #[arg(long, requires = "delete_branch")]
+    project_name: Option<String>,
 
     /// Enhance a prompt and output the result to stdout, then exit
     #[arg(long)]
@@ -217,6 +227,22 @@ async fn main() -> Result<()> {
             webui_addr: args.webui_addr,
         },
     )?;
+
+    // Delete-branch mode: drop one branch's index on the server and exit
+    if let (Some(branch), Some(name)) = (&args.delete_branch, &args.project_name) {
+        let (branch, name) = (branch.trim(), name.trim());
+        if branch.is_empty() || name.is_empty() {
+            return Err(anyhow!(
+                "--delete-branch and --project-name must not be empty"
+            ));
+        }
+        let project_root = env::current_dir()?;
+        let done = DeleteBranchIndexTool::new(config)
+            .delete(&project_root, name, branch)
+            .await?;
+        println!("{}", done);
+        return Ok(());
+    }
 
     // Index-only mode: index current directory and exit
     if args.index_only {

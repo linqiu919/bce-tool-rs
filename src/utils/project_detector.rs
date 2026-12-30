@@ -142,6 +142,25 @@ pub fn detect_git_workspace(path: &Path) -> Option<GitWorkspace> {
     })
 }
 
+/// The remote's default branch as `git clone` recorded it (origin/HEAD), with
+/// linked worktrees resolved to their main repository. None when unknown.
+pub fn default_branch(path: &Path) -> Option<String> {
+    let root = path.ancestors().find(|p| p.join(".git").exists())?;
+    let mut git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        let text = fs::read_to_string(&git_dir).ok()?;
+        git_dir = resolve_from(root, text.trim().strip_prefix("gitdir:")?.trim());
+        if let Ok(common) = fs::read_to_string(git_dir.join("commondir")) {
+            git_dir = resolve_from(&git_dir, common.trim());
+        }
+    }
+    fs::read_to_string(git_dir.join("refs/remotes/origin/HEAD"))
+        .ok()?
+        .trim()
+        .strip_prefix("ref: refs/remotes/origin/")
+        .map(str::to_string)
+}
+
 /// Working tree a git dir belongs to: `<root>/.git` → `<root>`; a bare
 /// repository (`repo.git`) is its own root.
 fn repo_root_of_git_dir(git_dir: &Path) -> Option<PathBuf> {

@@ -10,9 +10,12 @@ use tracing::{debug, error, info};
 
 use crate::config::Config;
 use crate::index::ProjectSessionManager;
+use crate::tools::delete_branch_index::{
+    DeleteBranchIndexArgs, DeleteBranchIndexToolDef, DELETE_BRANCH_INDEX_TOOL,
+};
 use crate::tools::enhance_prompt::{EnhancePromptArgs, EnhancePromptToolDef, ENHANCE_PROMPT_TOOL};
 use crate::tools::search_context::{SearchContextArgs, SearchContextToolDef, SEARCH_CONTEXT_TOOL};
-use crate::tools::{EnhancePromptTool, SearchContextTool};
+use crate::tools::{DeleteBranchIndexTool, EnhancePromptTool, SearchContextTool};
 
 /// Map tool name aliases to canonical names
 fn normalize_tool_name(name: &str) -> &str {
@@ -362,7 +365,7 @@ impl McpServer {
             },
             server_info: ServerInfo {
                 name: "bce-tool".to_string(),
-                version: "0.0.12".to_string(),
+                version: "0.0.13".to_string(),
             },
         };
 
@@ -378,6 +381,7 @@ impl McpServer {
             name: SEARCH_CONTEXT_TOOL.name.to_string(),
             description: SEARCH_CONTEXT_TOOL.description.to_string(),
             input_schema: SearchContextToolDef::get_input_schema(),
+            annotations: None,
         }];
 
         // Only expose enhance_prompt tool if not disabled
@@ -386,8 +390,16 @@ impl McpServer {
                 name: ENHANCE_PROMPT_TOOL.name.to_string(),
                 description: ENHANCE_PROMPT_TOOL.description.to_string(),
                 input_schema: EnhancePromptToolDef::get_input_schema(),
+                annotations: None,
             });
         }
+
+        tools.push(Tool {
+            name: DELETE_BRANCH_INDEX_TOOL.name.to_string(),
+            description: DELETE_BRANCH_INDEX_TOOL.description.to_string(),
+            input_schema: DeleteBranchIndexToolDef::get_input_schema(),
+            annotations: Some(DeleteBranchIndexToolDef::annotations()),
+        });
 
         let result = ListToolsResult { tools };
 
@@ -469,6 +481,34 @@ impl McpServer {
                 };
 
                 let tool = EnhancePromptTool::new(self.config.clone());
+                let result = tool.execute(args).await;
+
+                let call_result = CallToolResult {
+                    content: vec![TextContent::new(result.text)],
+                };
+
+                match serde_json::to_value(call_result) {
+                    Ok(value) => JsonRpcResponse::success(id, value),
+                    Err(e) => JsonRpcResponse::error(id, -32603, format!("Internal error: {}", e)),
+                }
+            }
+            "delete_branch_index" => {
+                let args: DeleteBranchIndexArgs = match serde_json::from_value(
+                    call_params
+                        .arguments
+                        .unwrap_or_else(|| serde_json::json!({})),
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return JsonRpcResponse::error(
+                            id,
+                            -32602,
+                            format!("Invalid arguments: {}", e),
+                        );
+                    }
+                };
+
+                let tool = DeleteBranchIndexTool::new(self.config.clone());
                 let result = tool.execute(args).await;
 
                 let call_result = CallToolResult {
