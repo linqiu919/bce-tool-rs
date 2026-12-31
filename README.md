@@ -50,7 +50,7 @@ English · [简体中文](README-zh-CN.md)
 **MCP & CLI versatility**
 
 - **Full MCP stdio server** – JSON-RPC 2.0 with handshake negotiation up to `2025-11-25` and automatic line-delimited / LSP `Content-Length` framing detection.
-- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, `--load-rules`, `--delete-branch`, or `--index-only`.
+- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, `--load-rules`, `--organize-memory`, `--delete-branch`, or `--index-only`.
 - **Multi-backend prompt enhancer** – Supports BCE/Augment, Claude, OpenAI, Gemini, and Codex endpoints, with an optional bilingual local Web UI (`--no-webbrowser-enhance-prompt` for terminal-only flows).
 
 ## Overview
@@ -247,7 +247,7 @@ Keeps a development rule the user stated, or changes one, so that later tasks ar
 
 ### `recall_memory`
 
-Looks up the memories of the current project: decisions, conventions, pitfalls and processes the code does not show. `search_context` already brings those for its question along. Without `query`, `files` and `ids` it gives an overview. The three memory tools are hidden when the server does not have the feature or the user turned memories off.
+Looks up the memories of the current project: decisions, conventions, pitfalls and processes the code does not show. `search_context` already brings those for its question along. Without `query`, `files` and `ids` it gives an overview. The memory tools are hidden when the server does not have the feature or the user turned memories off.
 
 | Parameter | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
@@ -283,6 +283,20 @@ Reports whether a memory is still right. A personal memory flagged as outdated i
 | `id` | `string` | Yes | ID of the memory |
 | `verdict` | `string` | Yes | `outdated` or `correct` |
 | `note` | `string` | For `outdated` | What is different now |
+
+### `organize_memory`
+
+Has the model set up on the BCE server look through the project's memories for duplicates, contradictions and what is out of date. It only suggests: the agent shows the suggestions and applies those you choose, and everything can be undone in the BCE console. Suggestions about team memories, and those with processes, commands or addresses, only you can apply, in the console or with `--organize-memory`. Hidden when no model is set up for it. Needs a personal `bce_` token.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `action` | `string` | Yes | `start`, `list`, `apply` or `ignore` |
+| `team` | `boolean` | No | The memories of the project's team instead of your own, for `start` and `list` |
+| `ids` | `string[]` | For `apply` and `ignore` | The suggestions you chose |
+| `keep` | `string` | For `apply` on a contradiction | ID of the memory that is right; the others are archived |
+
+To decide in the terminal instead, run `bce-tool --base-url … --token … --organize-memory` in the project. It shows each suggestion with the memories before and after and asks what to do.
 
 ### `delete_branch_index`
 
@@ -341,6 +355,8 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--project-name <name>` | — | Project name for `--delete-branch`, as listed in the console |
 | `--load-rules [task]` | — | Print the development rules for the current directory, then exit; without a task only those that always apply (works with `--project-id`) |
 | `--file <path>` | — | File the task is about for `--load-rules`, relative to the project root (repeatable) |
+| `--organize-memory` | `false` | Have the memories of the current project looked through and decide about each suggestion in the terminal, then exit |
+| `--team` | `false` | The memories of the project's team instead of your own, for `--organize-memory` |
 | `--index-only` | `false` | Index current directory and exit (no MCP server) |
 | `--enhance-prompt <text>` | — | One-shot prompt enhancement to stdout, then exit |
 | `--allow-non-git` | `false` | Allow indexing/searching directories outside a Git repository |
@@ -396,7 +412,7 @@ Uploads dynamically adjust concurrency (`1–8`) and timeout (`15s–180s`) usin
 ```text
 bce-tool-rs/
 ├── src/
-│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --load-rules / --delete-branch / --index-only)
+│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --load-rules / --organize-memory / --delete-branch / --index-only)
 │   ├── lib.rs                     # Library exports & USER_AGENT
 │   ├── config.rs                  # Config, extensions, default exclusions & scale strategies
 │   ├── http_logger.rs             # Optional HTTP request/response logger (BCE_HTTP_LOG)

@@ -50,7 +50,7 @@
 **多形态接入**
 
 - **完整 MCP 协议** – 基于 stdio 的 JSON-RPC 2.0，握手版本协商至 `2025-11-25`，自动检测行分隔 JSON 与 LSP `Content-Length` 帧格式。
-- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt`、`--load-rules`、`--delete-branch` 与 `--index-only`。
+- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt`、`--load-rules`、`--organize-memory`、`--delete-branch` 与 `--index-only`。
 - **多端点提示词增强** – 支持 BCE / Augment、Claude、OpenAI、Gemini、Codex，内置中英双语本地 Web UI（加 `--no-webbrowser-enhance-prompt` 可纯终端直出）。
 
 ## 概览
@@ -247,7 +247,7 @@ startup_timeout_ms = 60000
 
 ### `recall_memory`
 
-查询当前项目的记忆：代码里看不出来的决定、约定、踩过的坑和操作流程。`search_context` 已经会带上与问题有关的记忆。`query`、`files`、`ids` 都不传时给出概览。服务端没有这项功能，或用户关闭了记忆时，三个记忆工具都不显示。
+查询当前项目的记忆：代码里看不出来的决定、约定、踩过的坑和操作流程。`search_context` 已经会带上与问题有关的记忆。`query`、`files`、`ids` 都不传时给出概览。服务端没有这项功能，或用户关闭了记忆时，记忆工具都不显示。
 
 | 参数 | 类型 | 必需 | 说明 |
 | :--- | :--- | :---: | :--- |
@@ -283,6 +283,20 @@ startup_timeout_ms = 60000
 | `id` | `string` | 是 | 记忆编号 |
 | `verdict` | `string` | 是 | `outdated` 已过时，`correct` 仍然正确 |
 | `note` | `string` | 标为过时时 | 现在有什么不同 |
+
+### `organize_memory`
+
+让 BCE 服务端配置的模型检查项目记忆，找出重复、矛盾和过时的内容。它只给建议：智能体把建议列给你看，只采用你选中的，采用后可以在控制台撤销。涉及团队记忆，或包含操作流程、命令、网址的建议，只能由你自己在控制台或用 `--organize-memory` 采用。服务端没有可用的整理模型时不显示。需要个人令牌（`bce_`）。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `action` | `string` | 是 | `start` 开始整理，`list` 查看建议，`apply` 采用，`ignore` 忽略 |
+| `team` | `boolean` | 否 | 整理或查看项目所属团队的记忆，默认是你自己的 |
+| `ids` | `string[]` | 采用和忽略时 | 你选中的建议编号 |
+| `keep` | `string` | 采用矛盾类建议时 | 以哪条记忆为准，其余归档 |
+
+想在终端里处理，可以在项目目录运行 `bce-tool --base-url … --token … --organize-memory`，它会逐条显示整理前后的内容并询问怎么处理。
 
 ### `delete_branch_index`
 
@@ -341,6 +355,8 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--project-name <name>` | — | `--delete-branch` 对应的项目名，与控制台显示的一致 |
 | `--load-rules [task]` | — | 输出当前目录适用的开发规则后退出；不写任务时只给每次都带的规则（可配合 `--project-id`） |
 | `--file <path>` | — | `--load-rules` 涉及的文件，相对项目根目录（可重复传入） |
+| `--organize-memory` | `false` | 整理当前项目的记忆，在终端逐条确认后退出 |
+| `--team` | `false` | `--organize-memory` 整理团队的记忆，默认是你自己的 |
 | `--index-only` | `false` | 仅索引当前目录并退出（不启 MCP 服务） |
 | `--enhance-prompt <text>` | — | 一次性增强提示词输出到 stdout 后退出 |
 | `--allow-non-git` | `false` | 允许对非 Git 仓库目录执行索引/检索/增强 |
@@ -396,7 +412,7 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 ```text
 bce-tool-rs/
 ├── src/
-│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --load-rules / --delete-branch / --index-only）
+│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --load-rules / --organize-memory / --delete-branch / --index-only）
 │   ├── lib.rs                     # 库导出与 USER_AGENT
 │   ├── config.rs                  # 配置、文本扩展名、默认排除规则与规模策略
 │   ├── http_logger.rs             # 可选 HTTP 请求/响应日志（BCE_HTTP_LOG）

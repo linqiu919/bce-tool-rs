@@ -4,6 +4,7 @@ pub mod delete_branch_index;
 pub mod enhance_prompt;
 pub mod load_rules;
 pub mod memory;
+pub mod organize_memory;
 pub mod save_rule;
 pub mod search_context;
 

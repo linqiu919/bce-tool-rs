@@ -6,6 +6,7 @@ use bce_tool::enhancer::prompt_enhancer::{get_enhancer_endpoint, PromptEnhancer}
 use bce_tool::index::{IndexManager, SearchOptions};
 use bce_tool::mcp::{McpServer, TransportMode};
 use bce_tool::service::get_third_party_config;
+use bce_tool::tools::organize_memory::organize_in_terminal;
 use bce_tool::tools::{DeleteBranchIndexTool, LoadRulesTool};
 use clap::{Parser, ValueEnum};
 use std::env;
@@ -120,6 +121,15 @@ struct Args {
     /// File the task is about, relative to the project, for --load-rules (repeatable)
     #[arg(long = "file", requires = "load_rules")]
     files: Vec<String>,
+
+    /// Have a model look through your memories about the current project and
+    /// decide about its suggestions in the terminal, then exit
+    #[arg(long, default_value = "false", conflicts_with_all = ["search", "index_only", "enhance_prompt", "delete_branch", "load_rules"])]
+    organize_memory: bool,
+
+    /// The memories of the project's team instead of your own, for --organize-memory
+    #[arg(long, default_value = "false", requires = "organize_memory")]
+    team: bool,
 
     /// Enhance a prompt and output the result to stdout, then exit
     #[arg(long)]
@@ -270,6 +280,11 @@ async fn main() -> Result<()> {
             println!("{}", rules);
         }
         return Ok(());
+    }
+
+    // Organize-memory mode: ask the person at the terminal about each suggestion
+    if args.organize_memory {
+        return organize_in_terminal(config, env::current_dir()?, args.team).await;
     }
 
     // Index-only mode: index current directory and exit
