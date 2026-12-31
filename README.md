@@ -245,6 +245,45 @@ Keeps a development rule the user stated, or changes one, so that later tasks ar
 | `enabled` | `boolean` | No | Turns a rule of the user's own off or on |
 | `force` | `boolean` | No | Save although similar rules exist |
 
+### `recall_memory`
+
+Looks up the memories of the current project: decisions, conventions, pitfalls and processes the code does not show. `search_context` already brings those for its question along. Without `query`, `files` and `ids` it gives an overview. The three memory tools are hidden when the server does not have the feature or the user turned memories off.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `query` | `string` | No | What you want to know or are about to do |
+| `files` | `string[]` | No | Files or folders the memories should be about |
+| `ids` | `string[]` | No | IDs of memories to read in full |
+| `kind` | `string` | No | `decision`, `convention`, `pitfall` or `process` |
+
+### `save_memory`
+
+Writes down something worth knowing about the project, or brings one of the user's memories up to date. A memory belongs to the user until they share it with the team in the BCE console. Processes and memories that contain commands or addresses are only used after the user confirms them there, and texts that look like they contain a password or key are refused. For the places named in `code` only hashes of the lines are sent, by which BCE notices when that code changes. Needs a personal `bce_` token.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `kind` | `string` | New memories | `decision`, `convention`, `pitfall` or `process` |
+| `title` | `string` | New memories | The fact in one short sentence |
+| `reason` | `string` | New memories | Why it is so, or how you know |
+| `body` | `string` | No | What the title leaves out |
+| `code` | `string[]` | No | Up to 5 places it is about, such as `src/pay/retry.go:40-62` |
+| `id` | `string` | No | ID of the memory to change; only the fields given change |
+| `share` | `boolean` | No | Suggest to the user to share it with the team |
+| `force` | `boolean` | No | Save although similar memories exist |
+
+### `flag_memory`
+
+Reports whether a memory is still right. A personal memory flagged as outdated is not used any more until the user has looked at it; one of the team is only hidden from the user's own agents. Needs a personal `bce_` token.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `id` | `string` | Yes | ID of the memory |
+| `verdict` | `string` | Yes | `outdated` or `correct` |
+| `note` | `string` | For `outdated` | What is different now |
+
 ### `delete_branch_index`
 
 Deletes the BCE index of one finished branch to free storage. Local files, Git branches and other branches' indexes are not touched. Long-lived branches (`main`, `dev`, `test`, `release` and similar), the default branch, the checked-out branch, a project's only branch and projects you protected in the console are refused; delete those in the console. Needs a personal `bce_` token and a BCE server that supports it.
@@ -375,7 +414,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # Enhancement prompt templates
 │   ├── service/                   # Augment, Claude, OpenAI, Gemini, Codex adapters
 │   ├── strategy/                  # AIMD adaptive concurrency & EWMA metrics
-│   ├── tools/                     # search_context, enhance_prompt, load_rules, save_rule & delete_branch_index MCP tools
+│   ├── tools/                     # search_context, enhance_prompt, load_rules, save_rule, memory & delete_branch_index MCP tools
 │   └── utils/                     # Git branch/worktree detection & WSL path normalization
 └── tests/                         # Integration tests (460+ unit & integration tests)
 ```

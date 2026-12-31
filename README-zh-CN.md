@@ -245,6 +245,45 @@ startup_timeout_ms = 60000
 | `enabled` | `boolean` | 否 | 关闭或重新启用自己的规则 |
 | `force` | `boolean` | 否 | 有相近规则时仍然保存 |
 
+### `recall_memory`
+
+查询当前项目的记忆：代码里看不出来的决定、约定、踩过的坑和操作流程。`search_context` 已经会带上与问题有关的记忆。`query`、`files`、`ids` 都不传时给出概览。服务端没有这项功能，或用户关闭了记忆时，三个记忆工具都不显示。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `query` | `string` | 否 | 想了解什么，或准备做什么 |
+| `files` | `string[]` | 否 | 与哪些文件或目录有关 |
+| `ids` | `string[]` | 否 | 要读取全文的记忆编号 |
+| `kind` | `string` | 否 | `decision` 决定、`convention` 约定、`pitfall` 踩坑、`process` 流程 |
+
+### `save_memory`
+
+记下一条关于项目的知识，或更新用户自己的记忆。记忆先归用户个人，在 BCE 控制台分享后才归团队。流程类以及含命令或网址的记忆，要用户在控制台确认后才会使用；疑似含有密码或密钥的内容会被拒绝。`code` 指明的位置只发送每行内容的哈希，BCE 靠它发现代码有没有变动。需要个人令牌（`bce_`）。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `kind` | `string` | 新建时 | `decision`、`convention`、`pitfall` 或 `process` |
+| `title` | `string` | 新建时 | 用一句短话写出内容 |
+| `reason` | `string` | 新建时 | 为什么这样，或如何得知 |
+| `body` | `string` | 否 | 标题没写到的细节 |
+| `code` | `string[]` | 否 | 有关的代码位置，最多 5 处，例如 `src/pay/retry.go:40-62` |
+| `id` | `string` | 否 | 要更新的记忆编号，只改传入的字段 |
+| `share` | `boolean` | 否 | 建议用户分享给团队 |
+| `force` | `boolean` | 否 | 有相近记忆时仍然保存 |
+
+### `flag_memory`
+
+反馈一条记忆是否仍然正确。个人记忆标为过时后停止使用，等用户处理；团队记忆只对用户自己的智能体停用。需要个人令牌（`bce_`）。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `id` | `string` | 是 | 记忆编号 |
+| `verdict` | `string` | 是 | `outdated` 已过时，`correct` 仍然正确 |
+| `note` | `string` | 标为过时时 | 现在有什么不同 |
+
 ### `delete_branch_index`
 
 删除一个已完成分支的 BCE 索引，释放存储空间。不影响本地文件、Git 分支和其他分支的索引。`main`、`dev`、`test`、`release` 等长期分支、默认分支、当前检出的分支、项目仅剩的一个分支和你在控制台设为受保护的项目会被拒绝，需要时请在控制台删除。需要个人令牌（`bce_`）和支持该接口的 BCE 服务端。
@@ -375,7 +414,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # 增强提示词模板
 │   ├── service/                   # Augment、Claude、OpenAI、Gemini、Codex 适配
 │   ├── strategy/                  # AIMD 自适应并发与 EWMA 指标
-│   ├── tools/                     # search_context、enhance_prompt、load_rules、save_rule 与 delete_branch_index MCP 工具
+│   ├── tools/                     # search_context、enhance_prompt、load_rules、save_rule、记忆与 delete_branch_index MCP 工具
 │   └── utils/                     # Git 分支/worktree 识别与 WSL 路径规范化
 └── tests/                         # 集成测试（460+ 单元测试与集成测试）
 ```

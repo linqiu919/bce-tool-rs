@@ -16,10 +16,12 @@ use crate::tools::delete_branch_index::{
 };
 use crate::tools::enhance_prompt::{EnhancePromptArgs, EnhancePromptToolDef, ENHANCE_PROMPT_TOOL};
 use crate::tools::load_rules::{LoadRulesArgs, LoadRulesToolDef, LOAD_RULES_TOOL};
+use crate::tools::memory::MEMORY_TOOLS;
 use crate::tools::save_rule::{SaveRuleArgs, SaveRuleToolDef, SAVE_RULE_TOOL};
 use crate::tools::search_context::{SearchContextArgs, SearchContextToolDef, SEARCH_CONTEXT_TOOL};
 use crate::tools::{
-    DeleteBranchIndexTool, EnhancePromptTool, LoadRulesTool, SaveRuleTool, SearchContextTool,
+    DeleteBranchIndexTool, EnhancePromptTool, LoadRulesTool, MemoryTools, SaveRuleTool,
+    SearchContextTool,
 };
 
 /// Map tool name aliases to canonical names
@@ -417,6 +419,15 @@ impl McpServer {
             });
         }
 
+        if MemoryTools::new(self.config.clone()).supported().await {
+            tools.extend(MEMORY_TOOLS.iter().map(|tool| Tool {
+                name: tool.name.to_string(),
+                description: tool.description.to_string(),
+                input_schema: tool.get_input_schema(),
+                annotations: Some(tool.annotations()),
+            }));
+        }
+
         tools.push(Tool {
             name: DELETE_BRANCH_INDEX_TOOL.name.to_string(),
             description: DELETE_BRANCH_INDEX_TOOL.description.to_string(),
@@ -590,6 +601,20 @@ impl McpServer {
                 let tool = SaveRuleTool::new(self.config.clone());
                 let result = tool.execute(args).await;
 
+                let call_result = CallToolResult {
+                    content: vec![TextContent::new(result.text)],
+                };
+
+                match serde_json::to_value(call_result) {
+                    Ok(value) => JsonRpcResponse::success(id, value),
+                    Err(e) => JsonRpcResponse::error(id, -32603, format!("Internal error: {}", e)),
+                }
+            }
+            "recall_memory" | "save_memory" | "flag_memory" => {
+                let args = call_params.arguments.unwrap_or_else(|| json!({}));
+                let result = MemoryTools::new(self.config.clone())
+                    .execute(tool_name, args)
+                    .await;
                 let call_result = CallToolResult {
                     content: vec![TextContent::new(result.text)],
                 };
