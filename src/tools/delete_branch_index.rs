@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{error, info};
 
+use crate::bce_http;
 use crate::config::Config;
 use crate::tools::search_context::ToolResult;
 use crate::utils::project_detector::{default_branch, detect_git_workspace};
@@ -131,14 +132,13 @@ impl DeleteBranchIndexTool {
             return Err(anyhow!(reason));
         }
         info!("Deleting the index of {} ({})", name, branch);
-        let response = Client::builder()
+        let request = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?
             .post(format!("{}/branches/delete", self.config.base_url))
             .bearer_auth(&self.config.token)
-            .json(&json!({ "name": name, "branch": branch }))
-            .send()
-            .await?;
+            .json(&json!({ "name": name, "branch": branch }));
+        let response = bce_http::send_retrying(request).await?;
         let status = response.status();
         let body = response.text().await?;
         outcome(status, &body, name, branch)

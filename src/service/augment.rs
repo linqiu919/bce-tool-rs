@@ -8,6 +8,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::bce_http;
 use crate::config::Config;
 use crate::http_logger::{self, HttpRequestLog, HttpResponseLog};
 use crate::utils::project_detector::{
@@ -178,16 +179,18 @@ pub async fn call_new_endpoint(
             None
         };
 
-        let response = client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("User-Agent", USER_AGENT)
-            .header("x-request-id", &request_id)
-            .header("x-request-session-id", get_session_id())
-            .header("Authorization", format!("Bearer {}", config.token))
-            .json(&payload)
-            .send()
-            .await;
+        let response = bce_http::send_retrying(bce_http::with_repo(
+            client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .header("x-request-id", &request_id)
+                .header("x-request-session-id", get_session_id())
+                .header("Authorization", format!("Bearer {}", config.token))
+                .json(&payload),
+            project_root,
+        ))
+        .await;
 
         let duration_ms = start_time.elapsed().as_millis() as u64;
 
@@ -315,16 +318,17 @@ pub async fn call_old_endpoint(
         None
     };
 
-    let response = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("User-Agent", USER_AGENT)
-        .header("x-request-id", &request_id)
-        .header("x-request-session-id", get_session_id())
-        .header("Authorization", format!("Bearer {}", config.token))
-        .json(&payload)
-        .send()
-        .await;
+    let response = bce_http::send_retrying(
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .header("x-request-id", &request_id)
+            .header("x-request-session-id", get_session_id())
+            .header("Authorization", format!("Bearer {}", config.token))
+            .json(&payload),
+    )
+    .await;
 
     let duration_ms = start_time.elapsed().as_millis() as u64;
 

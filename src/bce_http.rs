@@ -1,0 +1,121 @@
+//! What every request to the BCE server shares: it reports the client's
+//! version, notes a newer release the server knows of, and can wait out a
+//! server that is restarting.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use reqwest::{RequestBuilder, Response};
+use tracing::warn;
+
+use crate::utils::project_detector::repo_key;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION_HEADER: &str = "X-BCE-Client-Version";
+const REPO_HEADER: &str = "X-BCE-Repo";
+const LATEST_HEADER: &str = "X-BCE-Client-Latest";
+
+/// Waits between tries; an upgrade of the server takes a few seconds.
+const RETRY_WAITS: [u64; 4] = [1, 2, 4, 5];
+
+/// After waiting in vain, later requests do not wait again for this long.
+const GIVE_UP_FOR: Duration = Duration::from_secs(60);
+
+static GAVE_UP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static LATEST: OnceLock<String> = OnceLock::new();
+static NOTICE_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// Tells the server which repository a request is about, see `repo_key`. A
+/// server that does not know the header ignores it.
+pub fn with_repo(request: RequestBuilder, project_root: Option<&Path>) -> RequestBuilder {
+    match project_root.and_then(repo_key) {
+        Some(key) => request.header(REPO_HEADER, key),
+        None => request,
+    }
+}
+
+/// Send one request to the BCE server.
+pub async fn send(request: RequestBuilder) -> reqwest::Result<Response> {
+    let response = request.header(VERSION_HEADER, VERSION).send().await?;
+    if let Some(latest) = response
+        .headers()
+        .get(LATEST_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| is_newer(v, VERSION))
+    {
+        let _ = LATEST.set(latest.to_string());
+    }
+    Ok(response)
+}
+
+/// Like `send`, but tries again while the server cannot be reached. Only for
+/// requests that may safely arrive twice.
+pub async fn send_retrying(request: RequestBuilder) -> reqwest::Result<Response> {
+    let gave_up = gave_up_at().is_some_and(|at| at.elapsed() < GIVE_UP_FOR);
+    let waits: &[u64] = if gave_up { &[] } else { &RETRY_WAITS };
+    for &wait in waits {
+        let Some(copy) = request.try_clone() else {
+            break;
+        };
+        let result = send(copy).await;
+        if !is_interruption(&result) {
+            *gave_up_at() = None;
+            return result;
+        }
+        warn!("BCE server is not reachable, retrying in {}s...", wait);
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    let result = send(request).await;
+    if !is_interruption(&result) {
+        *gave_up_at() = None;
+    } else if !gave_up {
+        *gave_up_at() = Some(Instant::now());
+    }
+    result
+}
+
+fn gave_up_at() -> std::sync::MutexGuard<'static, Option<Instant>> {
+    GAVE_UP_AT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A dropped or refused connection, or a proxy without its backend. Timeouts
+/// are not: the server is there, only slow.
+fn is_interruption(result: &reqwest::Result<Response>) -> bool {
+    match result {
+        Ok(response) => matches!(response.status().as_u16(), 502 | 503 | 521 | 523),
+        Err(e) => !e.is_timeout() && (e.is_connect() || e.is_request()),
+    }
+}
+
+/// How to get the newer version, once per process.
+pub fn take_update_notice() -> Option<String> {
+    let latest = LATEST.get()?;
+    if NOTICE_GIVEN.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    Some(format!(
+        "[bce-tool] Version {latest} is available (running {VERSION}). Please tell the user once: \
+         to update, change `bce-tool` to `bce-tool@{latest}` in the MCP configuration and restart the client."
+    ))
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_version(candidate), parse_version(current)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+/// Strictly `1.2.3`, since the text is shown to the agent.
+fn parse_version(v: &str) -> Option<[u32; 3]> {
+    if !v.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let parts: Vec<u32> = v
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    parts.try_into().ok()
+}

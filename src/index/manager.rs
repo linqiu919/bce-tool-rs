@@ -21,6 +21,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::bce_http;
 use crate::config::Config;
 use crate::http_logger::{self, HttpRequestLog, HttpResponseLog};
 use crate::strategy::{AdaptiveStrategy, ErrorType};
@@ -878,18 +879,19 @@ impl IndexManager {
                 None
             };
 
-            let response = self
-                .client
-                .post(&url)
-                .timeout(Duration::from_secs(20))
-                .header("Content-Type", "application/json")
-                .header("User-Agent", USER_AGENT)
-                .header("x-request-id", &request_id)
-                .header("x-request-session-id", get_session_id())
-                .header("Authorization", format!("Bearer {}", self.token))
-                .json(&request)
-                .send()
-                .await;
+            let response = bce_http::send(bce_http::with_repo(
+                self.client
+                    .post(&url)
+                    .timeout(Duration::from_secs(20))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .header("x-request-id", &request_id)
+                    .header("x-request-session-id", get_session_id())
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .json(&request),
+                Some(&self.project_root),
+            ))
+            .await;
 
             let duration_ms = start_time.elapsed().as_millis() as u64;
 
@@ -1671,7 +1673,7 @@ impl IndexManager {
                 None
             };
 
-            let result = client
+            let upload = client
                 .post(&url)
                 .timeout(Duration::from_millis(timeout_ms))
                 .header("Content-Type", "application/json")
@@ -1679,9 +1681,14 @@ impl IndexManager {
                 .header("x-request-id", &request_id)
                 .header("x-request-session-id", get_session_id())
                 .header("Authorization", format!("Bearer {}", token))
-                .json(&request)
-                .send()
-                .await;
+                .json(&request);
+            let upload = bce_http::with_repo(upload, Some(project_root));
+            // The first try waits out a restarting server.
+            let result = if attempt == 0 {
+                bce_http::send_retrying(upload).await
+            } else {
+                bce_http::send(upload).await
+            };
 
             let duration_ms = start_time.elapsed().as_millis() as u64;
             total_latency_ms += duration_ms;
@@ -2247,18 +2254,18 @@ impl IndexManager {
         let mut all_missing = Vec::new();
 
         for chunk in names.chunks(MISSING_PROBE_BATCH_SIZE) {
-            let response = self
-                .client
-                .post(&url)
-                .timeout(Duration::from_secs(20))
-                .header("Content-Type", "application/json")
-                .header("User-Agent", USER_AGENT)
-                .header("x-request-id", generate_request_id())
-                .header("x-request-session-id", get_session_id())
-                .header("Authorization", format!("Bearer {}", self.token))
-                .json(&Probe { blob_names: chunk })
-                .send()
-                .await?;
+            let response = bce_http::send_retrying(
+                self.client
+                    .post(&url)
+                    .timeout(Duration::from_secs(20))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .header("x-request-id", generate_request_id())
+                    .header("x-request-session-id", get_session_id())
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .json(&Probe { blob_names: chunk }),
+            )
+            .await?;
             let status = response.status();
             if !status.is_success() {
                 return Err(anyhow!("HTTP {}", status));
@@ -2413,17 +2420,19 @@ impl IndexManager {
                 None
             };
 
-            let response = client
-                .post(&url)
-                .timeout(Duration::from_secs(retrieval_timeout_secs))
-                .header("Content-Type", "application/json")
-                .header("User-Agent", USER_AGENT)
-                .header("x-request-id", &request_id)
-                .header("x-request-session-id", get_session_id())
-                .header("Authorization", format!("Bearer {}", token))
-                .json(&request)
-                .send()
-                .await;
+            let response = bce_http::send_retrying(bce_http::with_repo(
+                client
+                    .post(&url)
+                    .timeout(Duration::from_secs(retrieval_timeout_secs))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .header("x-request-id", &request_id)
+                    .header("x-request-session-id", get_session_id())
+                    .header("Authorization", format!("Bearer {}", token))
+                    .json(&request),
+                project_root,
+            ))
+            .await;
 
             let duration_ms = start_time.elapsed().as_millis() as u64;
 

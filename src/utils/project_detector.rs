@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 /// Get the .bce-tool directory path for a project
 /// Creates the directory if it doesn't exist
@@ -145,6 +146,16 @@ pub fn detect_git_workspace(path: &Path) -> Option<GitWorkspace> {
 /// The remote's default branch as `git clone` recorded it (origin/HEAD), with
 /// linked worktrees resolved to their main repository. None when unknown.
 pub fn default_branch(path: &Path) -> Option<String> {
+    fs::read_to_string(shared_git_dir(path)?.join("refs/remotes/origin/HEAD"))
+        .ok()?
+        .trim()
+        .strip_prefix("ref: refs/remotes/origin/")
+        .map(str::to_string)
+}
+
+/// The git dir with the refs and config that all worktrees of a repository
+/// share.
+fn shared_git_dir(path: &Path) -> Option<PathBuf> {
     let root = path.ancestors().find(|p| p.join(".git").exists())?;
     let mut git_dir = root.join(".git");
     if !git_dir.is_dir() {
@@ -154,11 +165,72 @@ pub fn default_branch(path: &Path) -> Option<String> {
             git_dir = resolve_from(&git_dir, common.trim());
         }
     }
-    fs::read_to_string(git_dir.join("refs/remotes/origin/HEAD"))
-        .ok()?
-        .trim()
-        .strip_prefix("ref: refs/remotes/origin/")
-        .map(str::to_string)
+    Some(git_dir)
+}
+
+/// Fingerprint of the repository `path` belongs to, taken from the address of
+/// its `origin` remote (or its first one). It lets the server recognize one
+/// repository in every member's clone without learning the address.
+pub fn repo_key(path: &Path) -> Option<String> {
+    let config = fs::read_to_string(shared_git_dir(path)?.join("config")).ok()?;
+    let mut remote = None;
+    let mut first = None;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            remote = line
+                .strip_prefix("[remote \"")
+                .and_then(|rest| rest.split('"').next());
+            continue;
+        }
+        let (Some(name), Some((key, value))) = (remote, line.split_once('=')) else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let url = value.trim().trim_matches('"');
+        if name == "origin" {
+            return repo_key_of(url);
+        }
+        first.get_or_insert(url);
+    }
+    repo_key_of(first?)
+}
+
+/// SHA-256 of a remote address without what differs between clones: "host/path"
+/// in lower case, no protocol, user, port or ".git". The server computes the
+/// same in internal/gitsync/repokey.go; keep both in step.
+fn repo_key_of(remote: &str) -> Option<String> {
+    let remote = remote.trim();
+    let (host, path) = match remote.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => return None,
+        Some((_, rest)) => {
+            let (host, path) = rest.split_once('/')?;
+            let host = host.rsplit('@').next()?;
+            match host.rsplit_once(':') {
+                Some((name, _)) if !host.ends_with(']') => (name, path),
+                _ => (host, path),
+            }
+        }
+        // The short form of ssh: [user@]host:path.
+        None => {
+            let (host, path) = remote.split_once(':')?;
+            if host.contains(['/', '\\']) {
+                return None;
+            }
+            (host.rsplit('@').next()?, path)
+        }
+    };
+    let path = path.to_ascii_lowercase();
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    // A one-letter host is a Windows drive.
+    if host.len() < 2 || path.is_empty() {
+        return None;
+    }
+    let name = format!("{}/{}", host.to_ascii_lowercase(), path);
+    Some(hex::encode(Sha256::digest(name)))
 }
 
 /// Working tree a git dir belongs to: `<root>/.git` → `<root>`; a bare

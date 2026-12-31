@@ -317,6 +317,9 @@ async fn main() -> Result<()> {
                 // Only the search result goes to stdout (logs go to stderr),
                 // so the output can be consumed directly by scripts / skills
                 println!("{}", result);
+                if let Some(notice) = bce_tool::bce_http::take_update_notice() {
+                    eprintln!("{}", notice);
+                }
                 return Ok(());
             }
             Err(e) => {

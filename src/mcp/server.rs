@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info};
 
+use crate::bce_http;
 use crate::config::Config;
 use crate::index::ProjectSessionManager;
 use crate::tools::delete_branch_index::{
@@ -447,9 +448,9 @@ impl McpServer {
                     SearchContextTool::with_sessions(self.config.clone(), self.sessions.clone());
                 let result = tool.execute(args).await;
 
-                let call_result = CallToolResult {
-                    content: vec![TextContent::new(result.text)],
-                };
+                let mut content = vec![TextContent::new(result.text)];
+                content.extend(bce_http::take_update_notice().map(TextContent::new));
+                let call_result = CallToolResult { content };
 
                 match serde_json::to_value(call_result) {
                     Ok(value) => JsonRpcResponse::success(id, value),
