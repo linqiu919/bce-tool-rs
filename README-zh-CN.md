@@ -226,6 +226,25 @@ startup_timeout_ms = 60000
 
 想在会话一开始就带上规则，可以在客户端的会话开始钩子里运行 `bce-tool --base-url … --token … --load-rules`，它只把规则输出到 stdout，没有规则时不输出。
 
+### `save_rule`
+
+把用户说的开发规则记到 BCE，或修改已有的规则，之后的任务会自动带上。个人规则和自己项目的规则立即生效；团队和公司的规则先存为草稿，由有权限的人在 BCE 控制台发布，已发布的也只能在控制台修改。已有相近的规则时会列出来，不重复保存。需要个人令牌（`bce_`）；服务端没有这项功能时不显示。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `scope` | `string` | 新建时 | `user` 个人、`project` 项目、`team` 团队、`org` 公司 |
+| `title` | `string` | 新建时 | 用一句短话写出规则 |
+| `id` | `string` | 否 | 要修改的规则编号，只改传入的字段 |
+| `team` | `string` | 否 | 团队名称，用户有多个团队时使用 |
+| `body`、`reason` | `string` | 否 | 细节，以及为什么有这条规则 |
+| `paths` | `string[]` | 否 | 规则针对的文件通配符 |
+| `topics` | `string[]` | 否 | 规则针对的任务；`paths` 和 `topics` 都不写时每次都带上 |
+| `trigger` | `string` | 否 | `always` 每次、`topic` 按任务、`files` 按文件、`manual` 点名时 |
+| `must` | `boolean` | 否 | 必须遵守，默认为建议 |
+| `enabled` | `boolean` | 否 | 关闭或重新启用自己的规则 |
+| `force` | `boolean` | 否 | 有相近规则时仍然保存 |
+
 ### `delete_branch_index`
 
 删除一个已完成分支的 BCE 索引，释放存储空间。不影响本地文件、Git 分支和其他分支的索引。`main`、`dev`、`test`、`release` 等长期分支、默认分支、当前检出的分支、项目仅剩的一个分支和你在控制台设为受保护的项目会被拒绝，需要时请在控制台删除。需要个人令牌（`bce_`）和支持该接口的 BCE 服务端。
@@ -356,7 +375,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # 增强提示词模板
 │   ├── service/                   # Augment、Claude、OpenAI、Gemini、Codex 适配
 │   ├── strategy/                  # AIMD 自适应并发与 EWMA 指标
-│   ├── tools/                     # search_context、enhance_prompt、load_rules 与 delete_branch_index MCP 工具
+│   ├── tools/                     # search_context、enhance_prompt、load_rules、save_rule 与 delete_branch_index MCP 工具
 │   └── utils/                     # Git 分支/worktree 识别与 WSL 路径规范化
 └── tests/                         # 集成测试（460+ 单元测试与集成测试）
 ```

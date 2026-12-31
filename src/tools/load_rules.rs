@@ -105,35 +105,9 @@ impl LoadRulesTool {
         Self { config }
     }
 
-    /// Whether the server has development rules. Asked once per process; a
-    /// server that cannot be reached right now is given the benefit of the
-    /// doubt.
+    /// Whether the server has development rules.
     pub async fn supported(&self) -> bool {
-        static ANSWER: OnceLock<bool> = OnceLock::new();
-        if let Some(answer) = ANSWER.get() {
-            return *answer;
-        }
-        match self.ask_features().await {
-            Ok((status, body)) => {
-                let Some(answer) = has_rules(status, &body) else {
-                    return true;
-                };
-                *ANSWER.get_or_init(|| answer)
-            }
-            Err(e) => {
-                debug!("could not ask the server for its features: {}", e);
-                true
-            }
-        }
-    }
-
-    async fn ask_features(&self) -> Result<(StatusCode, String)> {
-        let request = Client::new()
-            .get(format!("{}/features", self.config.base_url))
-            .timeout(Duration::from_secs(2))
-            .bearer_auth(&self.config.token);
-        let response = bce_http::send(request).await?;
-        Ok((response.status(), response.text().await?))
+        server_has(&self.config, "rules").await
     }
 
     /// Execute the tool
@@ -206,15 +180,43 @@ impl LoadRulesTool {
     }
 }
 
+/// Whether the server has a feature. Asked once per process; a server that
+/// cannot be reached right now is given the benefit of the doubt.
+pub async fn server_has(config: &Config, feature: &str) -> bool {
+    static ANSWER: OnceLock<Vec<String>> = OnceLock::new();
+    if ANSWER.get().is_none() {
+        match ask_features(config).await {
+            Ok((status, body)) => {
+                if let Some(features) = features_in(status, &body) {
+                    let _ = ANSWER.set(features);
+                }
+            }
+            Err(e) => debug!("could not ask the server for its features: {}", e),
+        }
+    }
+    ANSWER
+        .get()
+        .is_none_or(|features| features.iter().any(|f| f == feature))
+}
+
+async fn ask_features(config: &Config) -> Result<(StatusCode, String)> {
+    let request = Client::new()
+        .get(format!("{}/features", config.base_url))
+        .timeout(Duration::from_secs(2))
+        .bearer_auth(&config.token);
+    let response = bce_http::send(request).await?;
+    Ok((response.status(), response.text().await?))
+}
+
 /// None when the answer says nothing about the server's features.
-fn has_rules(status: StatusCode, body: &str) -> Option<bool> {
+fn features_in(status: StatusCode, body: &str) -> Option<Vec<String>> {
     if status.is_success() {
         // Older servers answer unknown paths with their console page.
         let parsed = serde_json::from_str::<FeaturesResponse>(body);
-        return Some(parsed.is_ok_and(|f| f.features.iter().any(|f| f == "rules")));
+        return Some(parsed.map(|f| f.features).unwrap_or_default());
     }
     let missing = status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED;
-    missing.then_some(false)
+    missing.then(Vec::new)
 }
 
 fn outcome(status: StatusCode, body: &str) -> Result<String> {

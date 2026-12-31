@@ -16,8 +16,11 @@ use crate::tools::delete_branch_index::{
 };
 use crate::tools::enhance_prompt::{EnhancePromptArgs, EnhancePromptToolDef, ENHANCE_PROMPT_TOOL};
 use crate::tools::load_rules::{LoadRulesArgs, LoadRulesToolDef, LOAD_RULES_TOOL};
+use crate::tools::save_rule::{SaveRuleArgs, SaveRuleToolDef, SAVE_RULE_TOOL};
 use crate::tools::search_context::{SearchContextArgs, SearchContextToolDef, SEARCH_CONTEXT_TOOL};
-use crate::tools::{DeleteBranchIndexTool, EnhancePromptTool, LoadRulesTool, SearchContextTool};
+use crate::tools::{
+    DeleteBranchIndexTool, EnhancePromptTool, LoadRulesTool, SaveRuleTool, SearchContextTool,
+};
 
 /// Map tool name aliases to canonical names
 fn normalize_tool_name(name: &str) -> &str {
@@ -405,6 +408,15 @@ impl McpServer {
             });
         }
 
+        if SaveRuleTool::new(self.config.clone()).supported().await {
+            tools.push(Tool {
+                name: SAVE_RULE_TOOL.name.to_string(),
+                description: SAVE_RULE_TOOL.description.to_string(),
+                input_schema: SaveRuleToolDef::get_input_schema(),
+                annotations: Some(SaveRuleToolDef::annotations()),
+            });
+        }
+
         tools.push(Tool {
             name: DELETE_BRANCH_INDEX_TOOL.name.to_string(),
             description: DELETE_BRANCH_INDEX_TOOL.description.to_string(),
@@ -548,6 +560,34 @@ impl McpServer {
                 };
 
                 let tool = LoadRulesTool::new(self.config.clone());
+                let result = tool.execute(args).await;
+
+                let call_result = CallToolResult {
+                    content: vec![TextContent::new(result.text)],
+                };
+
+                match serde_json::to_value(call_result) {
+                    Ok(value) => JsonRpcResponse::success(id, value),
+                    Err(e) => JsonRpcResponse::error(id, -32603, format!("Internal error: {}", e)),
+                }
+            }
+            "save_rule" => {
+                let args: SaveRuleArgs = match serde_json::from_value(
+                    call_params
+                        .arguments
+                        .unwrap_or_else(|| serde_json::json!({})),
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return JsonRpcResponse::error(
+                            id,
+                            -32602,
+                            format!("Invalid arguments: {}", e),
+                        );
+                    }
+                };
+
+                let tool = SaveRuleTool::new(self.config.clone());
                 let result = tool.execute(args).await;
 
                 let call_result = CallToolResult {

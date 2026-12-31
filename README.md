@@ -226,6 +226,25 @@ Loads the development rules that apply to a task: those of the company, the team
 
 To have the rules from the start of a session, run `bce-tool --base-url … --token … --load-rules` in your client's session start hook. It prints only the rules, and nothing when there are none.
 
+### `save_rule`
+
+Keeps a development rule the user stated, or changes one, so that later tasks are given it. Rules of the user and of their own projects apply at once. Rules of a team or the company are saved as drafts for somebody to publish in the BCE console, and published ones can only be changed there. When a similar rule exists, the tool lists it instead of saving a second one. Needs a personal `bce_` token; it is hidden when the server does not have the feature.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `scope` | `string` | New rules | `user`, `project`, `team` or `org` |
+| `title` | `string` | New rules | The rule in one short sentence |
+| `id` | `string` | No | ID of the rule to change; only the fields given change |
+| `team` | `string` | No | Name of the team, when the user has several |
+| `body`, `reason` | `string` | No | Details, and why the rule exists |
+| `paths` | `string[]` | No | Globs of the files the rule is about |
+| `topics` | `string[]` | No | Tasks the rule is about; without `paths` and `topics` it applies to every task |
+| `trigger` | `string` | No | `always`, `topic`, `files` or `manual` (only when named) |
+| `must` | `boolean` | No | Has to be followed, instead of recommended |
+| `enabled` | `boolean` | No | Turns a rule of the user's own off or on |
+| `force` | `boolean` | No | Save although similar rules exist |
+
 ### `delete_branch_index`
 
 Deletes the BCE index of one finished branch to free storage. Local files, Git branches and other branches' indexes are not touched. Long-lived branches (`main`, `dev`, `test`, `release` and similar), the default branch, the checked-out branch, a project's only branch and projects you protected in the console are refused; delete those in the console. Needs a personal `bce_` token and a BCE server that supports it.
@@ -356,7 +375,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # Enhancement prompt templates
 │   ├── service/                   # Augment, Claude, OpenAI, Gemini, Codex adapters
 │   ├── strategy/                  # AIMD adaptive concurrency & EWMA metrics
-│   ├── tools/                     # search_context, enhance_prompt, load_rules & delete_branch_index MCP tools
+│   ├── tools/                     # search_context, enhance_prompt, load_rules, save_rule & delete_branch_index MCP tools
 │   └── utils/                     # Git branch/worktree detection & WSL path normalization
 └── tests/                         # Integration tests (460+ unit & integration tests)
 ```
