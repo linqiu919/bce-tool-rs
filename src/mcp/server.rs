@@ -15,8 +15,9 @@ use crate::tools::delete_branch_index::{
     DeleteBranchIndexArgs, DeleteBranchIndexToolDef, DELETE_BRANCH_INDEX_TOOL,
 };
 use crate::tools::enhance_prompt::{EnhancePromptArgs, EnhancePromptToolDef, ENHANCE_PROMPT_TOOL};
+use crate::tools::load_rules::{LoadRulesArgs, LoadRulesToolDef, LOAD_RULES_TOOL};
 use crate::tools::search_context::{SearchContextArgs, SearchContextToolDef, SEARCH_CONTEXT_TOOL};
-use crate::tools::{DeleteBranchIndexTool, EnhancePromptTool, SearchContextTool};
+use crate::tools::{DeleteBranchIndexTool, EnhancePromptTool, LoadRulesTool, SearchContextTool};
 
 /// Map tool name aliases to canonical names
 fn normalize_tool_name(name: &str) -> &str {
@@ -340,7 +341,7 @@ impl McpServer {
         match request.method.as_str() {
             "initialize" => Some(self.handle_initialize(request.id, request.params)),
             "initialized" => None, // Notification, no response
-            "tools/list" => Some(self.handle_list_tools(request.id)),
+            "tools/list" => Some(self.handle_list_tools(request.id).await),
             "tools/call" => Some(self.handle_call_tool(request.id, request.params).await),
             "ping" => Some(JsonRpcResponse::success(request.id, json!({}))),
             _ => Some(JsonRpcResponse::error(
@@ -377,7 +378,7 @@ impl McpServer {
     }
 
     /// Handle list tools request
-    fn handle_list_tools(&self, id: Option<Value>) -> JsonRpcResponse {
+    async fn handle_list_tools(&self, id: Option<Value>) -> JsonRpcResponse {
         let mut tools = vec![Tool {
             name: SEARCH_CONTEXT_TOOL.name.to_string(),
             description: SEARCH_CONTEXT_TOOL.description.to_string(),
@@ -392,6 +393,15 @@ impl McpServer {
                 description: ENHANCE_PROMPT_TOOL.description.to_string(),
                 input_schema: EnhancePromptToolDef::get_input_schema(),
                 annotations: None,
+            });
+        }
+
+        if LoadRulesTool::new(self.config.clone()).supported().await {
+            tools.push(Tool {
+                name: LOAD_RULES_TOOL.name.to_string(),
+                description: LOAD_RULES_TOOL.description.to_string(),
+                input_schema: LoadRulesToolDef::get_input_schema(),
+                annotations: Some(LoadRulesToolDef::annotations()),
             });
         }
 
@@ -510,6 +520,34 @@ impl McpServer {
                 };
 
                 let tool = DeleteBranchIndexTool::new(self.config.clone());
+                let result = tool.execute(args).await;
+
+                let call_result = CallToolResult {
+                    content: vec![TextContent::new(result.text)],
+                };
+
+                match serde_json::to_value(call_result) {
+                    Ok(value) => JsonRpcResponse::success(id, value),
+                    Err(e) => JsonRpcResponse::error(id, -32603, format!("Internal error: {}", e)),
+                }
+            }
+            "load_rules" => {
+                let args: LoadRulesArgs = match serde_json::from_value(
+                    call_params
+                        .arguments
+                        .unwrap_or_else(|| serde_json::json!({})),
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return JsonRpcResponse::error(
+                            id,
+                            -32602,
+                            format!("Invalid arguments: {}", e),
+                        );
+                    }
+                };
+
+                let tool = LoadRulesTool::new(self.config.clone());
                 let result = tool.execute(args).await;
 
                 let call_result = CallToolResult {

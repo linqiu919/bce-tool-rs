@@ -6,7 +6,7 @@ use bce_tool::enhancer::prompt_enhancer::{get_enhancer_endpoint, PromptEnhancer}
 use bce_tool::index::{IndexManager, SearchOptions};
 use bce_tool::mcp::{McpServer, TransportMode};
 use bce_tool::service::get_third_party_config;
-use bce_tool::tools::DeleteBranchIndexTool;
+use bce_tool::tools::{DeleteBranchIndexTool, LoadRulesTool};
 use clap::{Parser, ValueEnum};
 use std::env;
 use tracing::{error, info, warn};
@@ -87,7 +87,7 @@ struct Args {
     #[arg(long)]
     search: Option<String>,
 
-    /// Cloud managed project ID for --search mode (skips local indexing)
+    /// Cloud managed project ID for --search and --load-rules (skips local indexing)
     #[arg(long)]
     project_id: Option<String>,
 
@@ -111,6 +111,15 @@ struct Args {
     /// Project name for --delete-branch, as listed in the BCE console
     #[arg(long, requires = "delete_branch")]
     project_name: Option<String>,
+
+    /// Print the development rules for the current directory and a task to
+    /// stdout, then exit. Without a task: the rules that always apply
+    #[arg(long, value_name = "TASK", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["search", "index_only", "enhance_prompt", "delete_branch"])]
+    load_rules: Option<String>,
+
+    /// File the task is about, relative to the project, for --load-rules (repeatable)
+    #[arg(long = "file", requires = "load_rules")]
+    files: Vec<String>,
 
     /// Enhance a prompt and output the result to stdout, then exit
     #[arg(long)]
@@ -241,6 +250,25 @@ async fn main() -> Result<()> {
             .delete(&project_root, name, branch)
             .await?;
         println!("{}", done);
+        return Ok(());
+    }
+
+    // Load-rules mode: print the rules, or nothing when there are none, so the
+    // output can be used by session hooks as it is
+    if let Some(ref task) = args.load_rules {
+        let project_root = env::current_dir()?;
+        let rules = LoadRulesTool::new(config)
+            .load(
+                Some(&project_root),
+                args.project_id.as_deref(),
+                task,
+                &args.files,
+                &[],
+            )
+            .await?;
+        if !rules.is_empty() {
+            println!("{}", rules);
+        }
         return Ok(());
     }
 

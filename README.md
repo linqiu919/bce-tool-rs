@@ -50,7 +50,7 @@ English · [简体中文](README-zh-CN.md)
 **MCP & CLI versatility**
 
 - **Full MCP stdio server** – JSON-RPC 2.0 with handshake negotiation up to `2025-11-25` and automatic line-delimited / LSP `Content-Length` framing detection.
-- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, `--delete-branch`, or `--index-only`.
+- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, `--load-rules`, `--delete-branch`, or `--index-only`.
 - **Multi-backend prompt enhancer** – Supports BCE/Augment, Claude, OpenAI, Gemini, and Codex endpoints, with an optional bilingual local Web UI (`--no-webbrowser-enhance-prompt` for terminal-only flows).
 
 ## Overview
@@ -213,6 +213,19 @@ Refines user prompts using codebase context and recent conversation history. By 
 | `conversation_history` | `string` | Yes | Recent exchanges (`User: ...\nAssistant: ...`) |
 | `project_root_path` | `string` | No | Absolute path to the project root (defaults to current working directory) |
 
+### `load_rules`
+
+Loads the development rules that apply to a task: those of the company, the team, the project and the user, written in the BCE console. `search_context` already brings the rules for its question along; this tool is for the moment before changing code, or for reading one rule or checklist by its ID. It is hidden when the server does not have the feature.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `task` | `string` | No | What is about to be done, in one or two sentences |
+| `files` | `string[]` | No | Files to be created or changed, relative to the project root |
+| `ids` | `string[]` | No | IDs of rules to read in full |
+
+To have the rules from the start of a session, run `bce-tool --base-url … --token … --load-rules` in your client's session start hook. It prints only the rules, and nothing when there are none.
+
 ### `delete_branch_index`
 
 Deletes the BCE index of one finished branch to free storage. Local files, Git branches and other branches' indexes are not touched. Long-lived branches (`main`, `dev`, `test`, `release` and similar), the default branch, the checked-out branch, a project's only branch and projects you protected in the console are refused; delete those in the console. Needs a personal `bce_` token and a BCE server that supports it.
@@ -268,6 +281,8 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--exclude-path <path>` | — | Exclude a relative file or directory from `--search` results (repeatable, up to 100 entries) |
 | `--delete-branch <branch>` | — | Delete this branch's BCE index, then exit (requires `--project-name`) |
 | `--project-name <name>` | — | Project name for `--delete-branch`, as listed in the console |
+| `--load-rules [task]` | — | Print the development rules for the current directory, then exit; without a task only those that always apply (works with `--project-id`) |
+| `--file <path>` | — | File the task is about for `--load-rules`, relative to the project root (repeatable) |
 | `--index-only` | `false` | Index current directory and exit (no MCP server) |
 | `--enhance-prompt <text>` | — | One-shot prompt enhancement to stdout, then exit |
 | `--allow-non-git` | `false` | Allow indexing/searching directories outside a Git repository |
@@ -323,7 +338,7 @@ Uploads dynamically adjust concurrency (`1–8`) and timeout (`15s–180s`) usin
 ```text
 bce-tool-rs/
 ├── src/
-│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --delete-branch / --index-only)
+│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --load-rules / --delete-branch / --index-only)
 │   ├── lib.rs                     # Library exports & USER_AGENT
 │   ├── config.rs                  # Config, extensions, default exclusions & scale strategies
 │   ├── http_logger.rs             # Optional HTTP request/response logger (BCE_HTTP_LOG)
@@ -341,7 +356,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # Enhancement prompt templates
 │   ├── service/                   # Augment, Claude, OpenAI, Gemini, Codex adapters
 │   ├── strategy/                  # AIMD adaptive concurrency & EWMA metrics
-│   ├── tools/                     # search_context, enhance_prompt & delete_branch_index MCP tools
+│   ├── tools/                     # search_context, enhance_prompt, load_rules & delete_branch_index MCP tools
 │   └── utils/                     # Git branch/worktree detection & WSL path normalization
 └── tests/                         # Integration tests (460+ unit & integration tests)
 ```

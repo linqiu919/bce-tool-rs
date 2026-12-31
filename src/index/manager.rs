@@ -309,13 +309,6 @@ fn generate_request_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-/// Generate a session ID (persistent for the lifetime of the process)
-fn get_session_id() -> &'static str {
-    use std::sync::OnceLock;
-    static SESSION_ID: OnceLock<String> = OnceLock::new();
-    SESSION_ID.get_or_init(|| Uuid::new_v4().to_string())
-}
-
 /// Blob data structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Blob {
@@ -870,7 +863,7 @@ impl IndexManager {
                         "application/json",
                         USER_AGENT,
                         &request_id,
-                        get_session_id(),
+                        bce_http::session_id(),
                         &self.token,
                     ),
                     body: request_body,
@@ -886,7 +879,7 @@ impl IndexManager {
                     .header("Content-Type", "application/json")
                     .header("User-Agent", USER_AGENT)
                     .header("x-request-id", &request_id)
-                    .header("x-request-session-id", get_session_id())
+                    .header("x-request-session-id", bce_http::session_id())
                     .header("Authorization", format!("Bearer {}", self.token))
                     .json(&request),
                 Some(&self.project_root),
@@ -1664,7 +1657,7 @@ impl IndexManager {
                         "application/json",
                         USER_AGENT,
                         &request_id,
-                        get_session_id(),
+                        bce_http::session_id(),
                         token,
                     ),
                     body: request_body,
@@ -1679,7 +1672,7 @@ impl IndexManager {
                 .header("Content-Type", "application/json")
                 .header("User-Agent", USER_AGENT)
                 .header("x-request-id", &request_id)
-                .header("x-request-session-id", get_session_id())
+                .header("x-request-session-id", bce_http::session_id())
                 .header("Authorization", format!("Bearer {}", token))
                 .json(&request);
             let upload = bce_http::with_repo(upload, Some(project_root));
@@ -2261,7 +2254,7 @@ impl IndexManager {
                     .header("Content-Type", "application/json")
                     .header("User-Agent", USER_AGENT)
                     .header("x-request-id", generate_request_id())
-                    .header("x-request-session-id", get_session_id())
+                    .header("x-request-session-id", bce_http::session_id())
                     .header("Authorization", format!("Bearer {}", self.token))
                     .json(&Probe { blob_names: chunk }),
             )
@@ -2411,7 +2404,7 @@ impl IndexManager {
                         "application/json",
                         USER_AGENT,
                         &request_id,
-                        get_session_id(),
+                        bce_http::session_id(),
                         token,
                     ),
                     body: request_body,
@@ -2427,7 +2420,7 @@ impl IndexManager {
                     .header("Content-Type", "application/json")
                     .header("User-Agent", USER_AGENT)
                     .header("x-request-id", &request_id)
-                    .header("x-request-session-id", get_session_id())
+                    .header("x-request-session-id", bce_http::session_id())
                     .header("Authorization", format!("Bearer {}", token))
                     .json(&request),
                 project_root,

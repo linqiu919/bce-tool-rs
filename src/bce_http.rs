@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::{RequestBuilder, Response};
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::utils::project_detector::repo_key;
 
@@ -26,6 +27,13 @@ const GIVE_UP_FOR: Duration = Duration::from_secs(60);
 static GAVE_UP_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static LATEST: OnceLock<String> = OnceLock::new();
 static NOTICE_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// Identifies this process in every request, so the server knows what it has
+/// already told the agent.
+pub fn session_id() -> &'static str {
+    static SESSION_ID: OnceLock<String> = OnceLock::new();
+    SESSION_ID.get_or_init(|| Uuid::new_v4().to_string())
+}
 
 /// Tells the server which repository a request is about, see `repo_key`. A
 /// server that does not know the header ignores it.
