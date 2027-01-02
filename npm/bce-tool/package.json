@@ -1,7 +1,7 @@
 {
   "name": "bce-tool",
-  "version": "0.0.13",
-  "description": "MCP server for codebase indexing, semantic search, and prompt enhancement",
+  "version": "0.1.0",
+  "description": "MCP client of Better Context Everywhere: shared rules, project memories and code search for coding agents",
   "publishConfig": {
     "access": "public"
   },
@@ -44,10 +44,10 @@
     "arm64"
   ],
   "optionalDependencies": {
-    "@bce-tool/darwin-universal": "0.0.13",
-    "@bce-tool/linux-x64": "0.0.13",
-    "@bce-tool/linux-arm64": "0.0.13",
-    "@bce-tool/win32-x64": "0.0.13",
-    "@bce-tool/win32-arm64": "0.0.13"
+    "@bce-tool/darwin-universal": "0.1.0",
+    "@bce-tool/linux-x64": "0.1.0",
+    "@bce-tool/linux-arm64": "0.1.0",
+    "@bce-tool/win32-x64": "0.1.0",
+    "@bce-tool/win32-arm64": "0.1.0"
   }
 }

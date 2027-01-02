@@ -1,20 +1,18 @@
 #!/bin/bash
-# Check that versions are in sync across Cargo.toml, MCP server info, and npm packages
+# Check that versions are in sync across Cargo.toml and npm packages
 
 set -e
 
 CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
-MCP_VERSION=$(grep -o 'version: "[^"]*"' src/mcp/server.rs | head -1 | sed 's/version: "\(.*\)"/\1/')
 NPM_VERSION=$(node -p "require('./npm/package.json').version")
 NPM_BIN_VERSION=$(node -p "require('./npm/bce-tool/package.json').version")
 
 echo "Cargo.toml version:          $CARGO_VERSION"
-echo "src/mcp/server.rs version:   $MCP_VERSION"
 echo "npm/package.json version:    $NPM_VERSION"
 echo "npm/bce-tool/package.json:   $NPM_BIN_VERSION"
 
 mismatch=0
-if [ "$CARGO_VERSION" != "$MCP_VERSION" ] || [ "$CARGO_VERSION" != "$NPM_VERSION" ] || [ "$CARGO_VERSION" != "$NPM_BIN_VERSION" ]; then
+if [ "$CARGO_VERSION" != "$NPM_VERSION" ] || [ "$CARGO_VERSION" != "$NPM_BIN_VERSION" ]; then
     mismatch=1
 fi
 

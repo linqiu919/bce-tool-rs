@@ -1,6 +1,6 @@
 {
   "name": "@bce-tool/win32-arm64",
-  "version": "0.0.13",
+  "version": "0.1.0",
   "description": "Platform-specific binary for bce-tool (Windows ARM64)",
   "license": "GPL-3.0-only OR LicenseRef-Commercial",
   "repository": {
