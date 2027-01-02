@@ -59,6 +59,8 @@ pub enum SessionStatus {
 /// Session response sender
 struct SessionResponder {
     sender: oneshot::Sender<String>,
+    /// Enhances the prompt of this session again, for its own project.
+    enhance: Option<EnhanceCallback>,
 }
 
 /// Enhancer HTTP Server
@@ -68,7 +70,6 @@ pub struct EnhancerServer {
     actual_addr: Arc<RwLock<Option<SocketAddr>>>,
     sessions: Arc<RwLock<HashMap<String, SessionData>>>,
     responders: Arc<Mutex<HashMap<String, SessionResponder>>>,
-    enhance_callback: Arc<RwLock<Option<EnhanceCallback>>>,
     /// Custom bind address requested via --webui-addr (set before start)
     bind_addr: Arc<RwLock<Option<SocketAddr>>>,
     pub timeout_ms: u64,
@@ -80,7 +81,6 @@ impl EnhancerServer {
             actual_addr: Arc::new(RwLock::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             responders: Arc::new(Mutex::new(HashMap::new())),
-            enhance_callback: Arc::new(RwLock::new(None)),
             bind_addr: Arc::new(RwLock::new(None)),
             timeout_ms: 8 * 60 * 1000, // 8 minutes
         }
@@ -181,7 +181,6 @@ impl EnhancerServer {
         // Clone references for the server task
         let sessions = self.sessions.clone();
         let responders = self.responders.clone();
-        let enhance_callback = self.enhance_callback.clone();
         let timeout_ms = self.timeout_ms;
 
         // Spawn server task
@@ -198,17 +197,12 @@ impl EnhancerServer {
                 let io = TokioIo::new(stream);
                 let sessions = sessions.clone();
                 let responders = responders.clone();
-                let enhance_callback = enhance_callback.clone();
 
                 tokio::spawn(async move {
                     let service = service_fn(|req| {
                         let sessions = sessions.clone();
                         let responders = responders.clone();
-                        let enhance_callback = enhance_callback.clone();
-                        async move {
-                            handle_request(req, sessions, responders, enhance_callback, timeout_ms)
-                                .await
-                        }
+                        async move { handle_request(req, sessions, responders, timeout_ms).await }
                     });
 
                     if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
@@ -283,7 +277,13 @@ impl EnhancerServer {
 
         {
             let mut responders = self.responders.lock().await;
-            responders.insert(session_id.clone(), SessionResponder { sender: tx });
+            responders.insert(
+                session_id.clone(),
+                SessionResponder {
+                    sender: tx,
+                    enhance: None,
+                },
+            );
         }
 
         {
@@ -336,10 +336,11 @@ impl EnhancerServer {
         }
     }
 
-    /// Set enhance callback
-    pub async fn set_enhance_callback(&self, callback: EnhanceCallback) {
-        let mut cb = self.enhance_callback.write().await;
-        *cb = Some(callback);
+    /// Set how the prompt of a session is enhanced again
+    pub async fn set_enhance_callback(&self, session_id: &str, callback: EnhanceCallback) {
+        if let Some(responder) = self.responders.lock().await.get_mut(session_id) {
+            responder.enhance = Some(callback);
+        }
     }
 }
 
@@ -354,7 +355,6 @@ async fn handle_request(
     req: Request<Incoming>,
     sessions: Arc<RwLock<HashMap<String, SessionData>>>,
     responders: Arc<Mutex<HashMap<String, SessionResponder>>>,
-    enhance_callback: Arc<RwLock<Option<EnhanceCallback>>>,
     timeout_ms: u64,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
@@ -375,9 +375,7 @@ async fn handle_request(
         (Method::GET, "/enhance") => serve_enhancer_ui(),
         (Method::GET, "/api/session") => get_session_data(query, sessions, timeout_ms).await,
         (Method::POST, "/api/submit") => handle_submit(req, sessions, responders).await,
-        (Method::POST, "/api/re-enhance") => {
-            handle_re_enhance(req, sessions, enhance_callback).await
-        }
+        (Method::POST, "/api/re-enhance") => handle_re_enhance(req, sessions, responders).await,
         _ => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header("Content-Type", "text/plain")
@@ -569,7 +567,7 @@ async fn handle_submit(
 async fn handle_re_enhance(
     req: Request<Incoming>,
     sessions: Arc<RwLock<HashMap<String, SessionData>>>,
-    enhance_callback: Arc<RwLock<Option<EnhanceCallback>>>,
+    responders: Arc<Mutex<HashMap<String, SessionResponder>>>,
 ) -> Response<Full<Bytes>> {
     let body = match read_body_with_limit(req, MAX_BODY_SIZE).await {
         Ok(b) => b,
@@ -617,10 +615,11 @@ async fn handle_re_enhance(
     }
 
     // Get callback
-    let callback = {
-        let cb = enhance_callback.read().await;
-        cb.clone()
-    };
+    let callback = responders
+        .lock()
+        .await
+        .get(&req_data.session_id)
+        .and_then(|responder| responder.enhance.clone());
 
     let callback = match callback {
         Some(cb) => cb,

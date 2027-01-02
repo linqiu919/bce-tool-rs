@@ -4,9 +4,9 @@
 
 # bce-tool
 
-**面向 Better Context Engine 的高性能实时 MCP 与 CLI 客户端。**
+**BCE（Better Context Everywhere）的 MCP 与命令行客户端。**
 
-使用 Rust 编写的代码库索引、语义检索与提示词增强客户端：原生文件实时监听、增量 checkpoint 同步，让 AI 编程助手零扫盘获取最新代码上下文。
+让不同的编码工具读取同一套团队规则、项目记忆与代码上下文。使用 Rust 编写，实时监听文件改动并增量同步。
 
 [![Rust](https://img.shields.io/badge/rust-1.91%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#概览) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#许可证与致谢) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
 
@@ -22,7 +22,7 @@
 
 ---
 
-`bce-tool` 是 [Better Context Engine](https://github.com/linqiu919/better-context-engine)（及兼容 ACE 协议服务端）的配套 Rust 客户端，同时提供常驻 MCP 服务器与一次性 CLI 模式。它会在后台实时监听活跃工作区的文件变动，仅增量上传差异内容并自动推进服务端快照，大幅降低检索延迟。
+`bce-tool` 是 [Better Context Everywhere](https://github.com/linqiu919/better-context-engine)（及兼容 ACE 协议服务端）的配套 Rust 客户端，同时提供常驻 MCP 服务器与一次性 CLI 模式。它会在后台实时监听活跃工作区的文件变动，仅增量上传差异内容并自动推进服务端快照，大幅降低检索延迟。
 
 > [!NOTE]
 > 默认情况下，索引、检索与提示词增强要求目标目录位于 Git 仓库内（可通过 `--allow-non-git` 放开），并对可索引文件施加 **250 MB** 体积上限，以防止误上传个人目录（如 Downloads）或超大生成数据。
@@ -50,7 +50,7 @@
 **多形态接入**
 
 - **完整 MCP 协议** – 基于 stdio 的 JSON-RPC 2.0，握手版本协商至 `2025-11-25`，自动检测行分隔 JSON 与 LSP `Content-Length` 帧格式。
-- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt`、`--delete-branch` 与 `--index-only`。
+- **一次性 CLI 模式** – 支持 `--search <query>`（无常驻进程，适合脚本与 Agent Skill；支持 `--project-id` 免本地 clone 直查云端项目、`--max-tokens`、`--path-prefix` 与 `--exclude-path`）、`--enhance-prompt`、`--load-rules`、`--organize-memory`、`--import-memory`、`--delete-branch` 与 `--index-only`。
 - **多端点提示词增强** – 支持 BCE / Augment、Claude、OpenAI、Gemini、Codex，内置中英双语本地 Web UI（加 `--no-webbrowser-enhance-prompt` 可纯终端直出）。
 
 ## 概览
@@ -60,7 +60,7 @@
 | 技术栈 | Rust（Tokio、Rayon、rustls、notify） |
 | npm 包 | [`bce-tool`](https://www.npmjs.com/package/bce-tool)（`npx` 自动拉取对应平台预编译二进制） |
 | 支持平台 | macOS Universal（x64 / arm64）、Linux（x64 / arm64 musl）、Windows（x64 / arm64） |
-| 配套服务端 | [Better Context Engine](https://github.com/linqiu919/better-context-engine) 或任意 ACE 兼容服务端 |
+| 配套服务端 | [Better Context Everywhere](https://github.com/linqiu919/better-context-engine) 或任意 ACE 兼容服务端 |
 | MCP 协议 | 握手协商最高 `2025-11-25`（`auto` / `lsp` / `line` 帧格式） |
 | 本地缓存 | `.bce-tool/index.bin`（mtime + 分块哈希）与 `.bce-tool/checkpoint.bin`（服务端快照状态） |
 
@@ -213,6 +213,65 @@ startup_timeout_ms = 60000
 | `conversation_history` | `string` | 是 | 近期对话历史（`User: ...\nAssistant: ...`） |
 | `project_root_path` | `string` | 否 | 项目根目录绝对路径（默认当前工作目录） |
 
+### `load_rules`
+
+获取适用于当前任务的开发规则（公司、团队、项目和个人规则），以及相关的项目记忆。`search_context` 附带的是与问题及检索到的文件相关的内容，修改代码之前仍应使用此工具，并传入准备修改的文件。也可以按编号读取某一条规则或记忆。服务端不支持时不显示。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `task` | `string` | 否 | 任务描述，一两句话即可 |
+| `files` | `string[]` | 否 | 准备新建或修改的文件，相对项目根目录 |
+| `ids` | `string[]` | 否 | 要读取全文的规则或记忆编号 |
+| `all` | `boolean` | 否 | 改为列出全部规则和记忆的标题与编号，用于查找要修改或移除的内容 |
+
+如需在会话开始时加载规则，可在客户端的会话开始钩子中运行 `bce-tool --base-url … --token … --load-rules`。该命令仅将规则输出到 stdout，没有规则时不输出。加上 `--rule-id <编号>` 可读取指定规则或记忆的全文。
+
+### `save_rule`
+
+将用户提出的开发规则保存到 BCE，或修改、停用已有的规则，后续相关任务会自动应用。个人规则和自己项目的规则立即生效；团队和公司的规则先存为草稿，由有权限的人在 BCE 控制台发布，已发布的也只能在控制台修改。已有相近的规则时会列出来，不重复保存。需要个人令牌（`bce_`）；服务端不支持时不显示。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `scope` | `string` | 新建时 | `user` 个人、`project` 项目、`team` 团队、`org` 公司 |
+| `title` | `string` | 新建时 | 用一句短话写出规则 |
+| `id` | `string` | 否 | 要修改的规则编号，只改传入的字段 |
+| `team` | `string` | 否 | 团队名称，用户有多个团队时使用 |
+| `body`、`reason` | `string` | 否 | 细节，以及为什么有这条规则 |
+| `paths` | `string[]` | 否 | 规则针对的文件通配符 |
+| `topics` | `string[]` | 否 | 规则针对的任务；`paths` 和 `topics` 都不填时适用于所有任务 |
+| `trigger` | `string` | 否 | `always` 每次、`topic` 按任务、`files` 按文件、`manual` 仅在用户指定时 |
+| `must` | `boolean` | 否 | 必须遵守，默认为建议 |
+| `enabled` | `boolean` | 否 | `false` 停用个人规则，`true` 重新启用；影响他人的规则只能在控制台停用 |
+| `force` | `boolean` | 否 | 有相近规则时仍然保存 |
+
+### `save_memory`
+
+保存一条项目记忆，或更新、移除用户自己的记忆。记忆默认归用户个人所有，在 BCE 控制台分享后归团队所有。流程类以及包含命令或网址的记忆，经用户在控制台确认后才会使用；疑似包含密码或密钥的内容会被拒绝。`code` 指定的位置仅发送每行内容的哈希，用于判断代码是否有改动。智能体的核对不等同于人工确认；团队记忆只能标为过时，且仅对标记者停用。需要个人令牌（`bce_`）；服务端不支持或用户已关闭项目记忆时不显示。
+
+| 参数 | 类型 | 必需 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | 是 | 项目根目录绝对路径 |
+| `kind` | `string` | 新建时 | `decision`、`convention`、`pitfall` 或 `process` |
+| `title` | `string` | 新建时 | 用一句短话写出内容 |
+| `reason` | `string` | 新建时 | 为什么这样，或如何得知 |
+| `body` | `string` | 否 | 标题未包含的细节 |
+| `code` | `string[]` | 否 | 有关的代码位置，最多 5 处，例如 `src/pay/retry.go:40-62` |
+| `id` | `string` | 否 | 要更新的记忆编号，只改传入的字段 |
+| `state` | `string` | 否 | 不修改内容时使用：`outdated` 已过时，`correct` 仍然正确，`removed` 不再需要（归档，可在控制台恢复） |
+| `note` | `string` | 标为过时时 | 现在有什么不同 |
+| `share` | `boolean` | 否 | 建议用户分享给团队 |
+| `force` | `boolean` | 否 | 有相近记忆时仍然保存 |
+
+#### 整理记忆
+
+在项目目录运行 `bce-tool --base-url … --token … --organize-memory`，由 BCE 服务端配置的模型找出重复、矛盾和过时的记忆。模型仅提供建议，命令会逐条显示整理前后的内容，并询问处理方式。
+
+#### 从 Claude Code 导入
+
+在项目目录运行 `bce-tool --base-url … --token … --import-memory`，可以导入 Claude Code 在本机为该项目保存的记忆（`~/.claude/projects/…/memory`）。命令会先列出清单，由你选择要导入的条目；涉及个人信息的条目不会列出，过长的内容会截断。导入后，需在 BCE 控制台确认才会生效。
+
 ### `delete_branch_index`
 
 删除一个已完成分支的 BCE 索引，释放存储空间。不影响本地文件、Git 分支和其他分支的索引。`main`、`dev`、`test`、`release` 等长期分支、默认分支、当前检出的分支、项目仅剩的一个分支和你在控制台设为受保护的项目会被拒绝，需要时请在控制台删除。需要个人令牌（`bce_`）和支持该接口的 BCE 服务端。
@@ -268,6 +327,12 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--exclude-path <path>` | — | `--search` 模式排除已读文件或目录（可重复传入，最多 100 条） |
 | `--delete-branch <branch>` | — | 删除该分支的 BCE 索引后退出（须同时指定 `--project-name`） |
 | `--project-name <name>` | — | `--delete-branch` 对应的项目名，与控制台显示的一致 |
+| `--load-rules [task]` | — | 输出当前目录适用的开发规则和相关记忆后退出；不填任务时仅输出适用于所有任务的规则（可配合 `--project-id`） |
+| `--file <path>` | — | `--load-rules` 涉及的文件，相对项目根目录（可重复传入） |
+| `--rule-id <id>` | — | `--load-rules` 要读取全文的规则或记忆编号（可重复） |
+| `--organize-memory` | `false` | 整理当前项目的记忆，在终端逐条确认后退出 |
+| `--team` | `false` | `--organize-memory` 整理团队的记忆，默认是你自己的 |
+| `--import-memory` | `false` | 导入 Claude Code 在本机为当前项目保存的记忆，在终端确认后退出 |
 | `--index-only` | `false` | 仅索引当前目录并退出（不启 MCP 服务） |
 | `--enhance-prompt <text>` | — | 一次性增强提示词输出到 stdout 后退出 |
 | `--allow-non-git` | `false` | 允许对非 Git 仓库目录执行索引/检索/增强 |
@@ -323,7 +388,7 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 ```text
 bce-tool-rs/
 ├── src/
-│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --delete-branch / --index-only）
+│   ├── main.rs                    # CLI 入口（MCP / --search / --enhance-prompt / --load-rules / --organize-memory / --import-memory / --delete-branch / --index-only）
 │   ├── lib.rs                     # 库导出与 USER_AGENT
 │   ├── config.rs                  # 配置、文本扩展名、默认排除规则与规模策略
 │   ├── http_logger.rs             # 可选 HTTP 请求/响应日志（BCE_HTTP_LOG）
@@ -341,7 +406,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # 增强提示词模板
 │   ├── service/                   # Augment、Claude、OpenAI、Gemini、Codex 适配
 │   ├── strategy/                  # AIMD 自适应并发与 EWMA 指标
-│   ├── tools/                     # search_context、enhance_prompt 与 delete_branch_index MCP 工具
+│   ├── tools/                     # search_context、enhance_prompt、load_rules、save_rule、记忆与 delete_branch_index MCP 工具
 │   └── utils/                     # Git 分支/worktree 识别与 WSL 路径规范化
 └── tests/                         # 集成测试（460+ 单元测试与集成测试）
 ```
@@ -356,7 +421,7 @@ cargo test
 
 ## 许可证与致谢
 
-本项目是 [missdeer](https://github.com/missdeer) 的 [ace-tool-rs](https://github.com/missdeer/ace-tool-rs) 的衍生项目，适配为 [Better Context Engine](https://github.com/linqiu919/better-context-engine) 的 `bce-tool` 客户端，沿用上游的双许可条款：
+本项目是 [missdeer](https://github.com/missdeer) 的 [ace-tool-rs](https://github.com/missdeer/ace-tool-rs) 的衍生项目，适配为 [Better Context Everywhere](https://github.com/linqiu919/better-context-engine) 的 `bce-tool` 客户端，沿用上游的双许可条款：
 
 - **非商业 / 个人用途** —— [GPL v3](LICENSE)
 - **商业 / 工作场景用途** —— 需向上游作者获取商业授权，见 [LICENSE-COMMERCIAL](LICENSE-COMMERCIAL)（联系 missdeer@gmail.com）

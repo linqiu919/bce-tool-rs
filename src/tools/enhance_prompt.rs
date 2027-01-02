@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{error, info};
@@ -19,27 +20,11 @@ pub struct EnhancePromptToolDef {
 /// Static tool definition
 pub static ENHANCE_PROMPT_TOOL: EnhancePromptToolDef = EnhancePromptToolDef {
     name: "enhance_prompt",
-    description: r#"Enhances user requirements by combining codebase context and conversation history to generate clearer, more specific, and actionable prompts.
+    description: r#"Rewrites the user's request into a clearer and more specific prompt, using the codebase and the conversation. It answers in the language of the request.
 
-IMPORTANT: Use this tool ONLY when:
-(1) User message contains explicit markers: -enhance, -enhancer, -Enhance, -Enhancer (case-insensitive, can appear anywhere in message).
-    Examples: "新加一个登录页面-Enhancer", "Add login feature -enhance"
-(2) User explicitly asks to "enhance my prompt" or "use enhance_prompt tool".
+Call it ONLY when the message contains -enhance or -enhancer, in any case and anywhere, as in "新加一个登录页面-Enhancer", or when the user asks to enhance their prompt. "Optimize this code" is not such a request.
 
-DO NOT use for general optimization requests like "optimize this code" or "improve this function" - those are code optimization requests, not prompt enhancement.
-
-IMPORTANT AFTER THE TOOL RETURNS:
-- Treat the returned text as a refined version of the user's instructions.
-- You MUST continue fulfilling the user's original request using that enhanced prompt.
-- Do NOT stop after displaying or quoting the enhanced prompt.
-- Unless the user explicitly asked only for prompt rewriting, proceed with implementation or the next task step.
-
-Features:
-- Automatic language detection (Chinese input → Chinese output, English input → English output)
-- Uses codebase context from indexed files
-- Considers conversation history for better context understanding
-
-Supports English and Chinese."#,
+Take the returned text as the user's refined instructions and go on with the task right away, unless the user only wanted the prompt."#,
 };
 
 impl EnhancePromptToolDef {
@@ -49,15 +34,15 @@ impl EnhancePromptToolDef {
             "properties": {
                 "project_root_path": {
                     "type": "string",
-                    "description": "Absolute path to the project root directory (optional, defaults to current working directory)"
+                    "description": "Absolute path of the project root; the current directory by default."
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "The original prompt to enhance"
+                    "description": "The original prompt."
                 },
                 "conversation_history": {
                     "type": "string",
-                    "description": "Recent conversation history (5-10 rounds) to help understand user intent and project context. Format: 'User: xxx\\nAssistant: yyy'"
+                    "description": "The last 5-10 rounds of the conversation, as 'User: xxx\\nAssistant: yyy'."
                 }
             },
             "required": ["prompt", "conversation_history"]
@@ -73,10 +58,12 @@ pub struct EnhancePromptArgs {
     pub conversation_history: Option<String>,
 }
 
-/// Tool result
+/// Tool result. An enhanced prompt may begin with "Error: " itself, so whether
+/// the tool failed is told apart.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
     pub text: String,
+    pub is_error: bool,
 }
 
 /// Enhance prompt tool
@@ -91,12 +78,26 @@ impl EnhancePromptTool {
 
     /// Execute the tool
     pub async fn execute(&self, args: EnhancePromptArgs) -> ToolResult {
+        match self.run(args).await {
+            Ok(text) => ToolResult {
+                text,
+                is_error: false,
+            },
+            Err(e) => {
+                error!("Enhancement failed: {}", e);
+                ToolResult {
+                    text: format!("Error: {}", e),
+                    is_error: true,
+                }
+            }
+        }
+    }
+
+    async fn run(&self, args: EnhancePromptArgs) -> Result<String> {
         let prompt = match &args.prompt {
             Some(p) if !p.is_empty() => p.clone(),
             _ => {
-                return ToolResult {
-                    text: "Error: prompt is required".to_string(),
-                };
+                bail!("prompt is required");
             }
         };
 
@@ -122,11 +123,9 @@ impl EnhancePromptTool {
                 && root.is_dir()
                 && !crate::utils::project_detector::is_inside_git_repo(root)
             {
-                return ToolResult {
-                    text: crate::utils::project_detector::non_git_repo_notice(
-                        &root.display().to_string(),
-                    ),
-                };
+                return Ok(crate::utils::project_detector::non_git_repo_notice(
+                    &root.display().to_string(),
+                ));
             }
 
             // Same restriction as indexing: refuse projects whose indexable
@@ -136,9 +135,7 @@ impl EnhancePromptTool {
                     Ok(manager) => {
                         let total_bytes = manager.indexable_size().await;
                         if total_bytes > crate::index::MAX_PROJECT_BYTES {
-                            return ToolResult {
-                                text: crate::index::project_too_large_notice(root, total_bytes),
-                            };
+                            return Ok(crate::index::project_too_large_notice(root, total_bytes));
                         }
                     }
                     Err(e) => {
@@ -149,17 +146,8 @@ impl EnhancePromptTool {
         }
 
         // Create enhancer and execute
-        let enhancer = match PromptEnhancer::new(self.config.clone()) {
-            Ok(e) => e,
-            Err(e) => {
-                error!("Failed to create PromptEnhancer: {}", e);
-                return ToolResult {
-                    text: format!("Error: {}", e),
-                };
-            }
-        };
-
-        let result = if self.config.no_webbrowser_enhance_prompt {
+        let enhancer = PromptEnhancer::new(self.config.clone())?;
+        if self.config.no_webbrowser_enhance_prompt {
             enhancer
                 .enhance_simple(&prompt, &conversation_history, project_root.as_deref())
                 .await
@@ -167,16 +155,6 @@ impl EnhancePromptTool {
             enhancer
                 .enhance(&prompt, &conversation_history, project_root.as_deref())
                 .await
-        };
-
-        match result {
-            Ok(enhanced) => ToolResult { text: enhanced },
-            Err(e) => {
-                error!("Enhancement failed: {}", e);
-                ToolResult {
-                    text: format!("Error: {}", e),
-                }
-            }
         }
     }
 }

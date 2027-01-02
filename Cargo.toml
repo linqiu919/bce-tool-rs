@@ -1,8 +1,8 @@
 [package]
 name = "bce-tool"
-version = "0.0.13"
+version = "0.1.0"
 edition = "2021"
-description = "MCP server for codebase indexing, semantic search, and prompt enhancement"
+description = "MCP client of Better Context Everywhere: shared rules, project memories and code search for coding agents"
 license = "GPL-3.0-only OR LicenseRef-Commercial"
 authors = ["missdeer", "linqiu919"]
 repository = "https://github.com/linqiu919/bce-tool-rs.git"
@@ -38,10 +38,8 @@ ignore = "0.4"
 
 # Encoding detection and conversion
 encoding_rs = "0.8"
-encoding_rs_io = "0.1"
 
 # Error handling
-thiserror = "1"
 anyhow = "1"
 
 # Logging

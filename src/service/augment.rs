@@ -8,6 +8,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::bce_http;
 use crate::config::Config;
 use crate::http_logger::{self, HttpRequestLog, HttpResponseLog};
 use crate::utils::project_detector::{
@@ -34,13 +35,6 @@ const REDACTED_TOKEN: &str = "<redacted>";
 /// Generate a unique request ID
 fn generate_request_id() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generate a session ID (persistent for the lifetime of the process)
-fn get_session_id() -> &'static str {
-    use std::sync::OnceLock;
-    static SESSION_ID: OnceLock<String> = OnceLock::new();
-    SESSION_ID.get_or_init(|| Uuid::new_v4().to_string())
 }
 
 /// Request payload for NEW prompt-enhancer endpoint (simplified, matches augment.mjs)
@@ -169,7 +163,7 @@ pub async fn call_new_endpoint(
                     "application/json",
                     USER_AGENT,
                     &request_id,
-                    get_session_id(),
+                    bce_http::session_id(),
                     REDACTED_TOKEN,
                 ),
                 body: request_body,
@@ -178,16 +172,18 @@ pub async fn call_new_endpoint(
             None
         };
 
-        let response = client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("User-Agent", USER_AGENT)
-            .header("x-request-id", &request_id)
-            .header("x-request-session-id", get_session_id())
-            .header("Authorization", format!("Bearer {}", config.token))
-            .json(&payload)
-            .send()
-            .await;
+        let response = bce_http::send_retrying(bce_http::with_repo(
+            client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .header("x-request-id", &request_id)
+                .header("x-request-session-id", bce_http::session_id())
+                .header("Authorization", format!("Bearer {}", config.token))
+                .json(&payload),
+            project_root,
+        ))
+        .await;
 
         let duration_ms = start_time.elapsed().as_millis() as u64;
 
@@ -306,7 +302,7 @@ pub async fn call_old_endpoint(
                 "application/json",
                 USER_AGENT,
                 &request_id,
-                get_session_id(),
+                bce_http::session_id(),
                 REDACTED_TOKEN,
             ),
             body: request_body,
@@ -315,16 +311,17 @@ pub async fn call_old_endpoint(
         None
     };
 
-    let response = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("User-Agent", USER_AGENT)
-        .header("x-request-id", &request_id)
-        .header("x-request-session-id", get_session_id())
-        .header("Authorization", format!("Bearer {}", config.token))
-        .json(&payload)
-        .send()
-        .await;
+    let response = bce_http::send_retrying(
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .header("x-request-id", &request_id)
+            .header("x-request-session-id", bce_http::session_id())
+            .header("Authorization", format!("Bearer {}", config.token))
+            .json(&payload),
+    )
+    .await;
 
     let duration_ms = start_time.elapsed().as_millis() as u64;
 

@@ -4,9 +4,9 @@
 
 # bce-tool
 
-**Fast, real-time MCP & CLI client for Better Context Engine.**
+**The MCP and command-line client of BCE (Better Context Everywhere).**
 
-A Rust-powered codebase indexing, semantic search, and prompt enhancement client — native OS file watching, incremental checkpoint sync, and zero-scan hot retrievals for your AI coding assistant.
+Gives all your coding tools the same team rules, project memories and code context. Written in Rust, with native file watching and incremental sync.
 
 [![Rust](https://img.shields.io/badge/rust-1.91%2B-CE422B?logo=rust&logoColor=white)](Cargo.toml) [![npm](https://img.shields.io/npm/v/bce-tool?color=2BB8B2&logo=npm&logoColor=white)](https://www.npmjs.com/package/bce-tool) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-456067)](#overview) [![Server](https://img.shields.io/badge/server-Better%20Context%20Engine-2BB8B2)](https://github.com/linqiu919/better-context-engine) [![License](https://img.shields.io/badge/license-GPLv3%20%2F%20Commercial-555)](#license--attribution) [![Telegram](https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white)](https://t.me/+b4fj3lJZBuEyZjQ9)
 
@@ -22,7 +22,7 @@ English · [简体中文](README-zh-CN.md)
 
 ---
 
-`bce-tool` is the companion Rust MCP server and one-shot CLI client for [Better Context Engine](https://github.com/linqiu919/better-context-engine) (and compatible ACE endpoints). It watches active workspaces in the background, uploads only changed content chunks, advances checkpoints automatically, and serves fresh codebase context to AI coding assistants with minimal latency.
+`bce-tool` is the companion Rust MCP server and one-shot CLI client for [Better Context Everywhere](https://github.com/linqiu919/better-context-engine) (and compatible ACE endpoints). It watches active workspaces in the background, uploads only changed content chunks, advances checkpoints automatically, and serves fresh codebase context to AI coding assistants with minimal latency.
 
 > [!NOTE]
 > By default, indexing, search, and prompt enhancement require the target directory to be inside a Git repository (pass `--allow-non-git` to opt out) and enforce a **250 MB** indexable project size limit to protect against accidentally uploading personal folders or massive generated datasets.
@@ -50,7 +50,7 @@ English · [简体中文](README-zh-CN.md)
 **MCP & CLI versatility**
 
 - **Full MCP stdio server** – JSON-RPC 2.0 with handshake negotiation up to `2025-11-25` and automatic line-delimited / LSP `Content-Length` framing detection.
-- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, `--delete-branch`, or `--index-only`.
+- **One-shot CLI modes** – Run `--search <query>` (ideal for scripts and Agent Skills with no resident process; supports `--project-id` cloud queries without local clone, `--max-tokens`, `--path-prefix`, and `--exclude-path`), `--enhance-prompt`, `--load-rules`, `--organize-memory`, `--import-memory`, `--delete-branch`, or `--index-only`.
 - **Multi-backend prompt enhancer** – Supports BCE/Augment, Claude, OpenAI, Gemini, and Codex endpoints, with an optional bilingual local Web UI (`--no-webbrowser-enhance-prompt` for terminal-only flows).
 
 ## Overview
@@ -60,7 +60,7 @@ English · [简体中文](README-zh-CN.md)
 | Implementation | Rust (Tokio, Rayon, rustls, notify) |
 | npm package | [`bce-tool`](https://www.npmjs.com/package/bce-tool) (precompiled native binaries via `npx`) |
 | Platforms | macOS Universal (x64 / arm64), Linux (x64 / arm64 musl), Windows (x64 / arm64) |
-| Server | [Better Context Engine](https://github.com/linqiu919/better-context-engine) or any ACE-compatible server |
+| Server | [Better Context Everywhere](https://github.com/linqiu919/better-context-engine) or any ACE-compatible server |
 | MCP protocol | Handshake negotiation up to `2025-11-25` (`auto` / `lsp` / `line` framing) |
 | Local cache | `.bce-tool/index.bin` (mtime + chunk hashes) & `.bce-tool/checkpoint.bin` (server checkpoint) |
 
@@ -213,6 +213,65 @@ Refines user prompts using codebase context and recent conversation history. By 
 | `conversation_history` | `string` | Yes | Recent exchanges (`User: ...\nAssistant: ...`) |
 | `project_root_path` | `string` | No | Absolute path to the project root (defaults to current working directory) |
 
+### `load_rules`
+
+Loads the development rules that apply to a task, those of the company, the team, the project and the user, along with the project memories that go with it. `search_context` brings those for its question and the files it found; before changing code, call this tool with the files that will change. It also reads one rule or memory by its ID. It is hidden when the server does not have the feature.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `task` | `string` | No | What is about to be done, in one or two sentences |
+| `files` | `string[]` | No | Files to be created or changed, relative to the project root |
+| `ids` | `string[]` | No | IDs of rules and memories to read in full |
+| `all` | `boolean` | No | List the titles and IDs of all rules and memories instead, to find one to change or remove |
+
+To have the rules from the start of a session, run `bce-tool --base-url … --token … --load-rules` in your client's session start hook. It prints only the rules, and nothing when there are none. Add `--rule-id <id>` to read a rule or memory in full.
+
+### `save_rule`
+
+Keeps a development rule the user stated, changes one or turns it off, so that later tasks are given it. Rules of the user and of their own projects apply at once. Rules of a team or the company are saved as drafts for somebody to publish in the BCE console, and published ones can only be changed there. When a similar rule exists, the tool lists it instead of saving a second one. Needs a personal `bce_` token; it is hidden when the server does not have the feature.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `scope` | `string` | New rules | `user`, `project`, `team` or `org` |
+| `title` | `string` | New rules | The rule in one short sentence |
+| `id` | `string` | No | ID of the rule to change; only the fields given change |
+| `team` | `string` | No | Name of the team, when the user has several |
+| `body`, `reason` | `string` | No | Details, and why the rule exists |
+| `paths` | `string[]` | No | Globs of the files the rule is about |
+| `topics` | `string[]` | No | Tasks the rule is about; without `paths` and `topics` it applies to every task |
+| `trigger` | `string` | No | `always`, `topic`, `files` or `manual` (only when named) |
+| `must` | `boolean` | No | Has to be followed, instead of recommended |
+| `enabled` | `boolean` | No | `false` turns a rule of the user's own off, `true` on again; rules for other people only in the console |
+| `force` | `boolean` | No | Save although similar rules exist |
+
+### `save_memory`
+
+Writes down something worth knowing about the project, or updates or retires one of the user's memories. A memory belongs to the user until they share it with the team in the BCE console. Processes and memories that contain commands or addresses are only used after the user confirms them there, and texts that look like they contain a password or key are refused. For the places named in `code` only hashes of the lines are sent, by which BCE notices when that code changes. An agent's check does not count as a person's confirmation, and a team's memory can only be flagged as outdated, which hides it from the user's own agents. Needs a personal `bce_` token; it is hidden when the server does not have the feature or the user turned memories off.
+
+| Parameter | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `project_root_path` | `string` | Yes | Absolute path to the project root |
+| `kind` | `string` | New memories | `decision`, `convention`, `pitfall` or `process` |
+| `title` | `string` | New memories | The fact in one short sentence |
+| `reason` | `string` | New memories | Why it is so, or how you know |
+| `body` | `string` | No | What the title leaves out |
+| `code` | `string[]` | No | Up to 5 places it is about, such as `src/pay/retry.go:40-62` |
+| `id` | `string` | No | ID of the memory to change; only the fields given change |
+| `state` | `string` | No | Instead of changes: `outdated`, `correct` or `removed` (archived, can be brought back in the console) |
+| `note` | `string` | For `outdated` | What is different now |
+| `share` | `boolean` | No | Suggest to the user to share it with the team |
+| `force` | `boolean` | No | Save although similar memories exist |
+
+#### Organize memories
+
+Run `bce-tool --base-url … --token … --organize-memory` in the project to have the model set up on the BCE server look for duplicates, contradictions and what is out of date. It only suggests: the command shows each suggestion with the memories before and after and asks what to do.
+
+#### Import from Claude Code
+
+Run `bce-tool --base-url … --token … --import-memory` in the project to take over what Claude Code has noted about it on this computer (`~/.claude/projects/…/memory`). It lists the notes and asks which ones to send; notes about you rather than the project are left out, and long ones are shortened. The imported ones wait in the BCE console until you confirm them.
+
 ### `delete_branch_index`
 
 Deletes the BCE index of one finished branch to free storage. Local files, Git branches and other branches' indexes are not touched. Long-lived branches (`main`, `dev`, `test`, `release` and similar), the default branch, the checked-out branch, a project's only branch and projects you protected in the console are refused; delete those in the console. Needs a personal `bce_` token and a BCE server that supports it.
@@ -268,6 +327,12 @@ bce-tool --base-url https://api.example.com --token your-bce-token \
 | `--exclude-path <path>` | — | Exclude a relative file or directory from `--search` results (repeatable, up to 100 entries) |
 | `--delete-branch <branch>` | — | Delete this branch's BCE index, then exit (requires `--project-name`) |
 | `--project-name <name>` | — | Project name for `--delete-branch`, as listed in the console |
+| `--load-rules [task]` | — | Print the development rules and project memories for the current directory, then exit; without a task only the rules that always apply (works with `--project-id`) |
+| `--file <path>` | — | File the task is about for `--load-rules`, relative to the project root (repeatable) |
+| `--rule-id <id>` | — | Rule or memory to print in full for `--load-rules` (repeatable) |
+| `--organize-memory` | `false` | Have the memories of the current project looked through and decide about each suggestion in the terminal, then exit |
+| `--team` | `false` | The memories of the project's team instead of your own, for `--organize-memory` |
+| `--import-memory` | `false` | Take over what Claude Code has noted about the current project on this computer, after asking in the terminal, then exit |
 | `--index-only` | `false` | Index current directory and exit (no MCP server) |
 | `--enhance-prompt <text>` | — | One-shot prompt enhancement to stdout, then exit |
 | `--allow-non-git` | `false` | Allow indexing/searching directories outside a Git repository |
@@ -323,7 +388,7 @@ Uploads dynamically adjust concurrency (`1–8`) and timeout (`15s–180s`) usin
 ```text
 bce-tool-rs/
 ├── src/
-│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --delete-branch / --index-only)
+│   ├── main.rs                    # CLI entry point (MCP / --search / --enhance-prompt / --load-rules / --organize-memory / --import-memory / --delete-branch / --index-only)
 │   ├── lib.rs                     # Library exports & USER_AGENT
 │   ├── config.rs                  # Config, extensions, default exclusions & scale strategies
 │   ├── http_logger.rs             # Optional HTTP request/response logger (BCE_HTTP_LOG)
@@ -341,7 +406,7 @@ bce-tool-rs/
 │   │   └── templates.rs           # Enhancement prompt templates
 │   ├── service/                   # Augment, Claude, OpenAI, Gemini, Codex adapters
 │   ├── strategy/                  # AIMD adaptive concurrency & EWMA metrics
-│   ├── tools/                     # search_context, enhance_prompt & delete_branch_index MCP tools
+│   ├── tools/                     # search_context, enhance_prompt, load_rules, save_rule, memory & delete_branch_index MCP tools
 │   └── utils/                     # Git branch/worktree detection & WSL path normalization
 └── tests/                         # Integration tests (460+ unit & integration tests)
 ```
@@ -356,7 +421,7 @@ cargo test
 
 ## License & Attribution
 
-This project is a fork of [ace-tool-rs](https://github.com/missdeer/ace-tool-rs) by [missdeer](https://github.com/missdeer), adapted as the `bce-tool` client for [Better Context Engine](https://github.com/linqiu919/better-context-engine). It inherits the upstream dual-license terms:
+This project is a fork of [ace-tool-rs](https://github.com/missdeer/ace-tool-rs) by [missdeer](https://github.com/missdeer), adapted as the `bce-tool` client for [Better Context Everywhere](https://github.com/linqiu919/better-context-engine). It inherits the upstream dual-license terms:
 
 - **Non-commercial / personal use** — [GPL v3](LICENSE)
 - **Commercial / workplace use** — requires a commercial license from the upstream author, see [LICENSE-COMMERCIAL](LICENSE-COMMERCIAL) (contact missdeer@gmail.com)

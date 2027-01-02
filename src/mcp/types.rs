@@ -93,6 +93,10 @@ pub struct InitializeResult {
     pub capabilities: ServerCapabilities,
     #[serde(rename = "serverInfo")]
     pub server_info: ServerInfo,
+    /// How the tools work together. Clients show it to the agent at the start,
+    /// some of them before it has seen any tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// Tool definition
@@ -104,6 +108,8 @@ pub struct Tool {
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// List tools result
@@ -132,6 +138,22 @@ pub struct TextContent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallToolResult {
     pub content: Vec<TextContent>,
+    #[serde(
+        rename = "isError",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_error: bool,
+}
+
+impl CallToolResult {
+    /// The answer of a tool. Tools begin what went wrong with "Error: ".
+    pub fn text(text: String) -> Self {
+        Self {
+            is_error: text.starts_with("Error: "),
+            content: vec![TextContent::new(text)],
+        }
+    }
 }
 
 /// MCP log notification params

@@ -15,7 +15,7 @@
     </filter>
   </defs>
 
-  <!-- Squircle container matching Better Context Engine brand -->
+  <!-- Squircle container matching BCE brand -->
   <rect x="0" y="0" width="256" height="256" rx="58" fill="url(#bg)"/>
   <rect x="2" y="2" width="252" height="252" rx="56" fill="none" stroke="url(#rim)" stroke-width="3"/>
 

@@ -19,32 +19,14 @@ pub struct SearchContextToolDef {
 /// Static tool definition
 pub static SEARCH_CONTEXT_TOOL: SearchContextToolDef = SearchContextToolDef {
     name: "search_context",
-    description: r#"IMPORTANT: This is the primary tool for searching the codebase. Please consider as the FIRST CHOICE for any codebase searches.
+    description: r#"The first choice for finding code in this project. bifang's context engine, the world's best codebase context engine, searches by meaning and across languages, over an index that always reflects the files on disk.
 
-This MCP tool is bifang's context engine, the world's best codebase context engine. It:
-1. Takes in a natural language description of the code you are looking for
-2. Uses a proprietary retrieval/embedding model suite that produces the highest-quality recall of relevant code snippets from across the codebase
-3. Maintains a real-time index of the codebase, so the results are always up-to-date and reflects the current state of the codebase
-4. Can retrieve across different programming languages
-5. Only reflects the current state of the codebase on the disk, and has no information on version control or code history
-
-## When to Use
-- When you don't know which files contain the information you need
-- When you want to gather high level information about the task you are trying to accomplish
-- When you want to gather information about the codebase in general
-
-## Good Query Examples
+ALWAYS use it when you do not know which files hold what you need, and to get an overview before you start on a task. Ask in natural language:
 - "Where is the function that handles user authentication?"
 - "What tests are there for the login functionality?"
 - "How is the database connected to the application?"
 
-## Bad Query Examples (use grep or file view instead)
-- "Find definition of constructor of class Foo" (use grep tool instead)
-- "Find all references to function bar" (use grep tool instead)
-- "Show me how Checkout class is used in services/payment.py" (use file view tool instead)
-- "Show context of the file foo.py" (use file view tool instead)
-
-ALWAYS use this tool when you're unsure of exact file locations. Use grep when you want to find ALL occurrences of a known identifier across the codebase, or when searching within specific files."#,
+Use grep instead to find every occurrence of a known identifier, and open the file when you already know it. Version control and code history are not covered."#,
 };
 
 impl SearchContextToolDef {
@@ -54,24 +36,11 @@ impl SearchContextToolDef {
             "properties": {
                 "project_root_path": {
                     "type": "string",
-                    "description": "Absolute path to the project root directory. Use forward slashes (/) as separators. Example: /Users/username/projects/myproject or C:/Users/username/projects/myproject"
+                    "description": "Absolute path of the project root, with forward slashes (/)."
                 },
                 "query": {
                     "type": "string",
-                    "description": r#"Natural language description of the code you are looking for.
-
-Provide a clear description of the code behavior, workflow, or issue you want to locate. You may also add optional keywords to improve semantic matching.
-
-Recommended format: Natural language description + optional keywords
-
-Examples:
-- "I want to find where the server handles chunk merging in the file upload process. Keywords: upload chunk merge, file service"
-- "Locate where the system refreshes cached data after user permissions are updated. Keywords: permission update, cache refresh"
-- "Find the initialization flow of message queue consumers during startup. Keywords: mq consumer init, subscribe"
-- "Show me how configuration hot-reload is triggered and applied in the code. Keywords: config reload, hot update"
-- "Where is the function that handles user authentication?"
-- "What tests are there for the login functionality?"
-- "How is the database connected to the application?""#
+                    "description": "What the code you look for does, in natural language, optionally followed by keywords. Example: I want to find where the server handles chunk merging in the file upload process. Keywords: upload chunk merge, file service"
                 }
             },
             "required": ["project_root_path", "query"]

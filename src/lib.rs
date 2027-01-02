@@ -1,5 +1,6 @@
 //! bce-tool library - MCP server for codebase indexing and semantic search
 
+pub mod bce_http;
 pub mod config;
 pub mod enhancer;
 pub mod http_logger;
