@@ -7,19 +7,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::index::manager::{
-    is_hard_skipped_relative_path, is_skipped_dir, HierarchicalIgnore, ProcessedFile,
+    has_skipped_ancestor, is_hard_skipped_relative_path, HierarchicalIgnore, ProcessedFile,
     ProcessedResult,
 };
 use crate::index::{Blob, IndexData, IndexManager, SearchOptions, MAX_PROJECT_BYTES};
@@ -30,6 +30,9 @@ const WATCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
 
 /// Upper bound on debounce deferral under continuous file writes.
 const WATCH_MAX_DEBOUNCE_WAIT: Duration = Duration::from_millis(2000);
+
+/// How long files that failed to upload wait before they are tried again.
+const UPLOAD_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Maximum number of concurrently watched projects kept warm in one MCP server.
 const MAX_WATCHED_PROJECTS: usize = 16;
@@ -44,6 +47,11 @@ impl PendingChanges {
     fn is_empty(&self) -> bool {
         self.paths.is_empty() && !self.needs_full_rescan
     }
+
+    fn merge(&mut self, other: PendingChanges) {
+        self.paths.extend(other.paths);
+        self.needs_full_rescan |= other.needs_full_rescan;
+    }
 }
 
 struct SyncState {
@@ -51,6 +59,9 @@ struct SyncState {
     watcher_active: bool,
     index_data: Option<Arc<IndexData>>,
     ignore: HierarchicalIgnore,
+    /// What failed to upload and when to try it again.
+    retry: PendingChanges,
+    retry_at: Instant,
     /// Kept alive for the lifetime of the session; dropped when the session is evicted.
     _watcher: Option<RecommendedWatcher>,
     bg_task: Option<JoinHandle<()>>,
@@ -99,6 +110,8 @@ impl SessionInner {
                 watcher_active: false,
                 index_data: None,
                 ignore: HierarchicalIgnore::new(project_root),
+                retry: PendingChanges::default(),
+                retry_at: Instant::now(),
                 _watcher: None,
                 bg_task: None,
             }),
@@ -128,6 +141,12 @@ impl SessionInner {
                     return;
                 }
             };
+
+            // Linux also reports files being opened. Reading is no change, and a
+            // scan opens every ignore file, which would set off the next scan.
+            if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() {
+                return;
+            }
 
             let mut should_wake = false;
             let Ok(mut p) = pending.lock() else {
@@ -235,6 +254,14 @@ impl SessionInner {
         );
     }
 
+    fn stop_watcher(state: &mut SyncState) {
+        if let Some(task) = state.bg_task.take() {
+            task.abort();
+        }
+        state._watcher = None;
+        state.watcher_active = false;
+    }
+
     fn take_pending(&self) -> PendingChanges {
         self.pending
             .lock()
@@ -268,6 +295,7 @@ impl SessionInner {
     async fn run_full_index_locked(&self, state: &mut SyncState) -> Result<()> {
         // Clear any pending deltas since we are about to scan the entire workspace.
         let _ = self.take_pending();
+        state.retry = PendingChanges::default();
 
         let index_result = self.manager.index_project().await;
         if index_result.status == "error" {
@@ -279,6 +307,7 @@ impl SessionInner {
                 "Indexing completed with some failures: {}",
                 index_result.message
             );
+            Self::retry_all_later(state);
         }
 
         state.index_data = Some(Arc::new(self.manager.load_index()));
@@ -287,11 +316,19 @@ impl SessionInner {
         Ok(())
     }
 
+    fn retry_all_later(state: &mut SyncState) {
+        state.retry.needs_full_rescan = true;
+        state.retry_at = Instant::now() + UPLOAD_RETRY_DELAY;
+    }
+
     /// Flush all queued watcher paths against `state` while holding `sync_lock`.
     /// Returns `Ok(true)` when the indexed blob set may have changed and is
     /// eligible for a background `POST /checkpoint-blobs` advance.
     async fn flush_pending_locked(&self, state: &mut SyncState) -> Result<bool> {
-        let pending = self.take_pending();
+        let mut pending = self.take_pending();
+        if !state.retry.is_empty() && Instant::now() >= state.retry_at {
+            pending.merge(std::mem::take(&mut state.retry));
+        }
         if pending.is_empty() {
             return Ok(false);
         }
@@ -357,12 +394,17 @@ impl SessionInner {
                 for (rel_path, hashes) in &plan.new_file_hashes {
                     if !hashes.iter().all(|h| uploaded.contains(h)) {
                         next_index.entries.remove(rel_path);
+                        state
+                            .retry
+                            .paths
+                            .insert(self.manager.project_root().join(rel_path));
                         dropped += 1;
                     }
                 }
                 if dropped > 0 {
+                    state.retry_at = Instant::now() + UPLOAD_RETRY_DELAY;
                     warn!(
-                        "Real-time sync: {} file(s) failed to upload and were dropped for retry",
+                        "Real-time sync: {} file(s) failed to upload and will be tried again",
                         dropped
                     );
                 }
@@ -397,12 +439,16 @@ impl SessionInner {
     ) -> Result<String> {
         info!("Starting search (session): {}", query);
 
-        let index_snapshot = {
+        let mut index_snapshot = {
             let mut state = self.sync_lock.lock().await;
 
             if !state.initialized {
-                self.run_full_index_locked(&mut state).await?;
+                // Watching comes first, so that edits made during the scan count.
                 self.ensure_watcher_started(&mut state);
+                if let Err(err) = self.run_full_index_locked(&mut state).await {
+                    Self::stop_watcher(&mut state);
+                    return Err(err);
+                }
             } else if !state.watcher_active {
                 // Watcher failed to start on this OS/repo: degrade to on-demand full scan.
                 self.run_full_index_locked(&mut state).await?;
@@ -419,24 +465,49 @@ impl SessionInner {
                 .ok_or_else(|| anyhow!("No index data available after sync"))?
         };
 
-        // Run retrieval outside `sync_lock` so watcher events keep queuing freely.
-        let (result, healed_index) = self
-            .manager
-            .search_with_index(query, index_snapshot.as_ref(), options)
-            .await?;
+        let mut healed = false;
+        loop {
+            // Run retrieval outside `sync_lock` so watcher events keep queuing freely.
+            let (result, incomplete) = self
+                .manager
+                .search_with_index(query, index_snapshot.as_ref(), options)
+                .await?;
+            if !incomplete || healed {
+                return Ok(result);
+            }
 
-        if let Some(updated) = healed_index {
+            // Searches that run at the same time find the same blobs missing.
+            // The first one uploads them, the others go on with its index.
             let mut state = self.sync_lock.lock().await;
-            state.index_data = Some(Arc::new(updated));
-            state.initialized = true;
+            let current = match state.index_data.clone() {
+                Some(current) if !Arc::ptr_eq(&current, &index_snapshot) => current,
+                _ => {
+                    match self.manager.heal_missing_blobs(&index_snapshot).await {
+                        Ok(true) => {}
+                        Ok(false) => Self::retry_all_later(&mut state),
+                        Err(e) => {
+                            warn!(
+                                "Automatic self-heal failed ({}); returning server response",
+                                e
+                            );
+                            return Ok(result);
+                        }
+                    }
+                    healed = true;
+                    let current = Arc::new(self.manager.load_index());
+                    state.index_data = Some(current.clone());
+                    state.initialized = true;
+                    current
+                }
+            };
+            index_snapshot = current;
         }
-
-        Ok(result)
     }
 }
 
-/// Inspect dirty paths via `fs::metadata` (ignoring OS event kinds) and build
-/// the incremental upload & index update plan.
+/// Inspect dirty paths on disk (ignoring OS event kinds) and build the
+/// incremental upload & index update plan. Like the full scan it does not follow
+/// symbolic links.
 fn build_incremental_plan(
     manager: &IndexManager,
     mut index_data: IndexData,
@@ -465,7 +536,7 @@ fn build_incremental_plan(
             continue;
         }
 
-        match fs::metadata(&abs_path) {
+        match fs::symlink_metadata(&abs_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if remove_path_or_prefix(&mut index_data, &rel_str) {
                     changed = true;
@@ -556,20 +627,6 @@ fn build_incremental_plan(
         changed,
         over_size_limit,
     }
-}
-
-fn has_skipped_ancestor(abs_path: &Path, project_root: &Path) -> bool {
-    let mut cur = abs_path.parent();
-    while let Some(dir) = cur {
-        if dir == project_root || !dir.starts_with(project_root) {
-            break;
-        }
-        if is_skipped_dir(dir, project_root) {
-            return true;
-        }
-        cur = dir.parent();
-    }
-    false
 }
 
 /// Remove either an exact file entry or every entry nested under a deleted directory.

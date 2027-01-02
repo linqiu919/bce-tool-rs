@@ -106,6 +106,7 @@ fn test_initialize_result() {
             name: "test".to_string(),
             version: "1.0.0".to_string(),
         },
+        instructions: None,
     };
 
     let json = serde_json::to_string(&result).unwrap();
@@ -123,6 +124,7 @@ fn test_tool_definition() {
             "properties": {}
         }),
         annotations: None,
+        meta: None,
     };
 
     let json = serde_json::to_string(&tool).unwrap();
@@ -139,12 +141,14 @@ fn test_list_tools_result() {
                 description: "First tool".to_string(),
                 input_schema: json!({}),
                 annotations: None,
+                meta: None,
             },
             Tool {
                 name: "tool2".to_string(),
                 description: "Second tool".to_string(),
                 input_schema: json!({}),
                 annotations: None,
+                meta: None,
             },
         ],
     };
@@ -193,6 +197,7 @@ fn test_call_tool_result() {
             TextContent::new("Result 1".to_string()),
             TextContent::new("Result 2".to_string()),
         ],
+        is_error: false,
     };
 
     let json = serde_json::to_string(&result).unwrap();

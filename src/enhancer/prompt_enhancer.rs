@@ -187,29 +187,6 @@ impl PromptEnhancer {
             info!("Loaded {} file chunks", blob_names.len());
         }
 
-        // Set up enhance callback for re-enhancement
-        let config = self.config.clone();
-        let client = self.client.clone();
-        let callback_project_root = project_root.map(|p| p.to_path_buf());
-        let callback = Arc::new(move |prompt: String, history: String, blobs: Vec<String>| {
-            let config = config.clone();
-            let client = client.clone();
-            let project_root = callback_project_root.clone();
-            Box::pin(async move {
-                call_prompt_enhancer_api_static(
-                    &client,
-                    &config,
-                    &prompt,
-                    &history,
-                    &blobs,
-                    project_root.as_deref(),
-                )
-                .await
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>
-        });
-        self.server.set_enhance_callback(callback).await;
-
         // Call prompt-enhancer API
         info!("Calling prompt-enhancer API...");
         let enhanced_prompt = self
@@ -230,6 +207,7 @@ impl PromptEnhancer {
                 original_prompt,
                 conversation_history,
                 &blob_names,
+                project_root,
             )
             .await?;
 
@@ -244,6 +222,7 @@ impl PromptEnhancer {
         original_prompt: &str,
         conversation_history: &str,
         blob_names: &[String],
+        project_root: Option<&Path>,
     ) -> Result<String> {
         // Set custom bind address if configured
         if let Some(ref addr_str) = self.config.webui_addr {
@@ -265,6 +244,31 @@ impl PromptEnhancer {
                 conversation_history.to_string(),
                 blob_names.to_vec(),
             )
+            .await;
+
+        // Set up enhance callback for re-enhancement
+        let config = self.config.clone();
+        let client = self.client.clone();
+        let callback_project_root = project_root.map(|p| p.to_path_buf());
+        let callback = Arc::new(move |prompt: String, history: String, blobs: Vec<String>| {
+            let config = config.clone();
+            let client = client.clone();
+            let project_root = callback_project_root.clone();
+            Box::pin(async move {
+                call_prompt_enhancer_api_static(
+                    &client,
+                    &config,
+                    &prompt,
+                    &history,
+                    &blobs,
+                    project_root.as_deref(),
+                )
+                .await
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>
+        });
+        self.server
+            .set_enhance_callback(&session_id, callback)
             .await;
 
         // Build URL

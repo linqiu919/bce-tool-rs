@@ -2,6 +2,7 @@
 
 pub mod delete_branch_index;
 pub mod enhance_prompt;
+pub mod import_memory;
 pub mod load_rules;
 pub mod memory;
 pub mod organize_memory;

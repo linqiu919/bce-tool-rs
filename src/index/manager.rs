@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -38,6 +38,10 @@ const MAX_BLOB_SIZE: usize = 128 * 1024;
 
 /// Maximum batch size in bytes (1MB, aligned with official augment.mjs)
 const MAX_BATCH_SIZE: usize = 1024 * 1024;
+
+/// Longest a 429 is waited out. The per-minute limit ends within this; the daily
+/// quota asks to wait until midnight, which fails the upload instead.
+const MAX_RATE_LIMIT_WAIT_SECS: u64 = 60;
 
 /// Maximum index size in bytes (256MB)
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
@@ -108,6 +112,22 @@ pub(crate) fn is_skipped_dir(path: &Path, project_root: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| SKIP_DIR_NAMES.iter().any(|d| name.eq_ignore_ascii_case(d)))
+}
+
+/// Whether a path lies below a directory the scan does not enter: a hard-skipped
+/// one or a symbolic link, which may lead out of the project.
+pub(crate) fn has_skipped_ancestor(abs_path: &Path, project_root: &Path) -> bool {
+    let mut cur = abs_path.parent();
+    while let Some(dir) = cur {
+        if dir == project_root || !dir.starts_with(project_root) {
+            break;
+        }
+        if is_skipped_dir(dir, project_root) || dir.is_symlink() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
 }
 
 /// Fast path-only check (no filesystem I/O) used inside the OS file-watcher
@@ -409,6 +429,8 @@ struct BatchUploadResult {
     latency_ms: u64,
     error_type: Option<ErrorType>,
     success: bool,
+    /// Uploading anything more is pointless for now.
+    stop: bool,
 }
 
 /// Maximum number of `exclude_paths` entries accepted in a single search request.
@@ -632,6 +654,26 @@ pub struct IndexManager {
     cli_overrides: crate::config::CliOverrides,
 }
 
+/// Replaces a file as a whole. Every call has a temporary file of its own, as
+/// several searches, or several processes, may write the same file.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    let unique = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("bin.{}-{}.tmp", std::process::id(), unique));
+    let written = fs::write(&tmp, bytes).and_then(|()| {
+        // On Windows the target has to go first.
+        #[cfg(windows)]
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        fs::rename(&tmp, path)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
 impl IndexManager {
     pub fn new(config: Arc<Config>, project_root: PathBuf) -> Result<Self> {
         let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
@@ -724,6 +766,24 @@ impl IndexManager {
             ignore,
             &self.compiled_patterns,
         )
+    }
+
+    /// The text of a file as it is indexed, None when the index leaves it out.
+    /// Takes the path relative to the project root.
+    pub(crate) fn indexed_text(&self, relative: &str) -> Option<String> {
+        let path = self.project_root.join(relative);
+        let mut ignore = HierarchicalIgnore::new(self.project_root.clone());
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file()
+            || meta.len() > MAX_BLOB_SIZE as u64
+            || !self.is_indexable_file(&path)
+            || has_skipped_ancestor(&path, &self.project_root)
+            || self.should_exclude_with_ignore(&path, false, &mut ignore)
+        {
+            return None;
+        }
+        let content = Self::read_file_with_encoding(&path).ok()?;
+        (!Self::is_binary_content(&content)).then(|| Self::sanitize_content(&content))
     }
 
     /// Check whether a file matches configured indexable text extensions or filenames.
@@ -986,126 +1046,107 @@ impl IndexManager {
     }
 
     /// Execute retrieval using an already-synced in-memory `IndexData` without
-    /// rescanning the filesystem. Returns `(formatted_text, healed_index)` where
-    /// `healed_index` is `Some(updated_index)` if automatic missing-blob self-heal
-    /// ran and refreshed local entries.
+    /// rescanning the filesystem. Returns `(formatted_text, incomplete)` where
+    /// `incomplete` says that the server lacks blobs of the index, which
+    /// `heal_missing_blobs` uploads again.
     pub(crate) async fn search_with_index(
         &self,
         query: &str,
-        initial_index: &IndexData,
+        index: &IndexData,
         options: &SearchOptions,
-    ) -> Result<(String, Option<IndexData>)> {
-        let mut healed = false;
-        let mut refreshed_index: Option<IndexData> = None;
-
-        loop {
-            let index_ref = refreshed_index.as_ref().unwrap_or(initial_index);
-            let current_blobs = Self::sorted_unique_blobs(index_ref);
-            if current_blobs.is_empty() {
-                return Err(anyhow!("No blobs found after indexing"));
-            }
-
-            let prev_ckpt = self.load_checkpoint();
-            let payload = Self::build_blobs_payload(&current_blobs, prev_ckpt.as_ref());
-
-            if let Some(ref ckpt_id) = payload.checkpoint_id {
-                info!(
-                    "Searching {} chunks via checkpoint {} (+{} / -{} delta)...",
-                    current_blobs.len(),
-                    ckpt_id,
-                    payload.added_blobs.len(),
-                    payload.deleted_blobs.len()
-                );
-            } else {
-                info!(
-                    "Searching {} chunks (full manifest)...",
-                    current_blobs.len()
-                );
-            }
-
-            let search_response = match self.execute_search_once(query, payload, options).await? {
-                SearchAttempt::Ok(resp) => resp,
-                SearchAttempt::CheckpointGone => {
-                    warn!("Server rejected checkpoint (410 Gone); falling back to full manifest");
-                    self.clear_checkpoint();
-                    let full_payload = BlobsPayload {
-                        checkpoint_id: None,
-                        added_blobs: current_blobs.clone(),
-                        deleted_blobs: Vec::new(),
-                    };
-                    match self
-                        .execute_search_once(query, full_payload, options)
-                        .await?
-                    {
-                        SearchAttempt::Ok(resp) => resp,
-                        SearchAttempt::CheckpointGone => {
-                            return Err(anyhow!(
-                                "Search failed: server returned 410 Gone for full manifest"
-                            ));
-                        }
-                    }
-                }
-            };
-
-            let missing_blobs = search_response
-                .retrieval_status
-                .as_ref()
-                .map(|s| s.missing_blobs)
-                .unwrap_or(0);
-
-            if !healed && missing_blobs > 0 {
-                warn!(
-                    "Server reported {} missing blob(s) in checkpoint; attempting automatic self-heal",
-                    missing_blobs
-                );
-                healed = true;
-                if let Err(e) = self.heal_missing_blobs(&current_blobs).await {
-                    warn!(
-                        "Automatic self-heal failed ({}); returning server response",
-                        e
-                    );
-                } else {
-                    refreshed_index = Some(self.load_index());
-                    continue;
-                }
-            }
-
-            if missing_blobs == 0 {
-                if let Some(new_ckpt_id) = search_response
-                    .checkpoint_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                {
-                    let unchanged = prev_ckpt.as_ref().is_some_and(|p| {
-                        p.checkpoint_id == new_ckpt_id && p.blob_hashes == current_blobs
-                    });
-                    if !unchanged {
-                        let next_state = CheckpointState {
-                            version: CURRENT_CHECKPOINT_VERSION,
-                            base_url: self.base_url.clone(),
-                            checkpoint_id: new_ckpt_id.to_string(),
-                            blob_hashes: current_blobs,
-                        };
-                        if let Err(e) = self.save_checkpoint(&next_state) {
-                            warn!("Failed to persist checkpoint state: {}", e);
-                        }
-                    }
-                }
-            }
-
-            let text = match search_response.formatted_retrieval {
-                Some(result) if !result.is_empty() => {
-                    info!("Search complete");
-                    result
-                }
-                _ => {
-                    info!("No relevant code found");
-                    "No relevant code context found for your query.".to_string()
-                }
-            };
-
-            return Ok((text, refreshed_index));
+    ) -> Result<(String, bool)> {
+        let current_blobs = Self::sorted_unique_blobs(index);
+        if current_blobs.is_empty() {
+            return Err(anyhow!("No blobs found after indexing"));
         }
+
+        let prev_ckpt = self.load_checkpoint();
+        let payload = Self::build_blobs_payload(&current_blobs, prev_ckpt.as_ref());
+
+        if let Some(ref ckpt_id) = payload.checkpoint_id {
+            info!(
+                "Searching {} chunks via checkpoint {} (+{} / -{} delta)...",
+                current_blobs.len(),
+                ckpt_id,
+                payload.added_blobs.len(),
+                payload.deleted_blobs.len()
+            );
+        } else {
+            info!(
+                "Searching {} chunks (full manifest)...",
+                current_blobs.len()
+            );
+        }
+
+        let search_response = match self.execute_search_once(query, payload, options).await? {
+            SearchAttempt::Ok(resp) => resp,
+            SearchAttempt::CheckpointGone => {
+                warn!("Server rejected checkpoint (410 Gone); falling back to full manifest");
+                self.clear_checkpoint();
+                let full_payload = BlobsPayload {
+                    checkpoint_id: None,
+                    added_blobs: current_blobs.clone(),
+                    deleted_blobs: Vec::new(),
+                };
+                match self
+                    .execute_search_once(query, full_payload, options)
+                    .await?
+                {
+                    SearchAttempt::Ok(resp) => resp,
+                    SearchAttempt::CheckpointGone => {
+                        return Err(anyhow!(
+                            "Search failed: server returned 410 Gone for full manifest"
+                        ));
+                    }
+                }
+            }
+        };
+
+        let missing_blobs = search_response
+            .retrieval_status
+            .as_ref()
+            .map(|s| s.missing_blobs)
+            .unwrap_or(0);
+
+        if missing_blobs > 0 {
+            warn!("Server reported {} missing blob(s)", missing_blobs);
+        }
+
+        if missing_blobs == 0 {
+            if let Some(new_ckpt_id) = search_response
+                .checkpoint_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                let unchanged = prev_ckpt.as_ref().is_some_and(|p| {
+                    p.checkpoint_id == new_ckpt_id && p.blob_hashes == current_blobs
+                });
+                if !unchanged {
+                    let next_state = CheckpointState {
+                        version: CURRENT_CHECKPOINT_VERSION,
+                        base_url: self.base_url.clone(),
+                        checkpoint_id: new_ckpt_id.to_string(),
+                        blob_hashes: current_blobs,
+                    };
+                    if let Err(e) = self.save_checkpoint(&next_state) {
+                        warn!("Failed to persist checkpoint state: {}", e);
+                    }
+                }
+            }
+        }
+
+        let text = match search_response.formatted_retrieval {
+            Some(result) if !result.is_empty() => {
+                info!("Search complete");
+                result
+            }
+            _ => {
+                info!("No relevant code found");
+                "No relevant code context found for your query.".to_string()
+            }
+        };
+
+        Ok((text, missing_blobs > 0))
     }
 
     /// Simple pattern matching (supports * and ?) - kept for tests
@@ -1174,19 +1215,7 @@ impl IndexManager {
     pub fn save_index(&self, data: &IndexData) -> Result<()> {
         let options = bincode::DefaultOptions::new().with_limit(MAX_INDEX_BYTES);
         let bytes = options.serialize(data)?;
-        let tmp_path = self.index_file_path.with_extension("bin.tmp");
-
-        // Write to temporary file
-        fs::write(&tmp_path, &bytes)?;
-
-        // Atomic rename (on Windows, need to remove target first)
-        #[cfg(windows)]
-        if self.index_file_path.exists() {
-            fs::remove_file(&self.index_file_path)?;
-        }
-
-        fs::rename(&tmp_path, &self.index_file_path)?;
-        Ok(())
+        write_atomically(&self.index_file_path, &bytes)
     }
 
     /// Load persisted server checkpoint state for the current `base_url`
@@ -1224,17 +1253,7 @@ impl IndexManager {
     fn save_checkpoint(&self, state: &CheckpointState) -> Result<()> {
         let options = bincode::DefaultOptions::new().with_limit(MAX_CHECKPOINT_BYTES);
         let bytes = options.serialize(state)?;
-        let tmp_path = self.checkpoint_file_path.with_extension("bin.tmp");
-
-        fs::write(&tmp_path, &bytes)?;
-
-        #[cfg(windows)]
-        if self.checkpoint_file_path.exists() {
-            fs::remove_file(&self.checkpoint_file_path)?;
-        }
-
-        fs::rename(&tmp_path, &self.checkpoint_file_path)?;
-        Ok(())
+        write_atomically(&self.checkpoint_file_path, &bytes)
     }
 
     /// Remove persisted checkpoint state (e.g. on 410 Gone or self-heal)
@@ -1248,31 +1267,7 @@ impl IndexManager {
 
     /// Read file with encoding detection (avoids updating file access time on Windows)
     fn read_file_with_encoding(path: &Path) -> Result<String> {
-        let bytes = Self::read_file_bytes(path)?;
-
-        // Try different encodings
-        let encodings = [UTF_8, GBK, GB18030, WINDOWS_1252];
-
-        for encoding in encodings {
-            let (content, _, had_errors) = encoding.decode(&bytes);
-            if !had_errors {
-                let content_str = content.to_string();
-                // Check for replacement characters
-                let replacement_count = content_str.matches('\u{FFFD}').count();
-                let threshold = if content_str.len() < 100 {
-                    5
-                } else {
-                    (content_str.len() as f64 * 0.05) as usize
-                };
-
-                if replacement_count <= threshold {
-                    return Ok(content_str);
-                }
-            }
-        }
-
-        // Fallback to UTF-8 with lossy conversion
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        Self::decode_bytes_with_encoding(&Self::read_file_bytes(path)?)
     }
 
     /// Decode bytes with encoding detection (for use when bytes are already read)
@@ -1602,6 +1597,14 @@ impl IndexManager {
                 } else {
                     error!("Batch {} upload failed", i + 1);
                     failed_batch_count += 1;
+                    if result.stop && !batch_queue.is_empty() {
+                        warn!(
+                            "Upload quota used up; skipping the remaining {} batches",
+                            batch_queue.len()
+                        );
+                        failed_batch_count += batch_queue.len();
+                        batch_queue.clear();
+                    }
                 }
             }
         }
@@ -1625,6 +1628,7 @@ impl IndexManager {
                 latency_ms: 0,
                 error_type: Some(ErrorType::ClientError),
                 success: false,
+                stop: false,
             };
         }
 
@@ -1723,6 +1727,7 @@ impl IndexManager {
                             latency_ms: total_latency_ms,
                             error_type: Some(ErrorType::ClientError),
                             success: false,
+                            stop: false,
                         };
                     }
 
@@ -1758,6 +1763,7 @@ impl IndexManager {
                             latency_ms: total_latency_ms,
                             error_type: Some(ErrorType::ClientError),
                             success: false,
+                            stop: false,
                         };
                     }
 
@@ -1783,11 +1789,13 @@ impl IndexManager {
                                 latency_ms: total_latency_ms,
                                 error_type: None,
                                 success: true,
+                                stop: false,
                             };
                         }
                     }
 
-                    if status == 429 && attempt < max_retries - 1 {
+                    let long_wait = status == 429 && retry_after > MAX_RATE_LIMIT_WAIT_SECS;
+                    if status == 429 && !long_wait && attempt < max_retries - 1 {
                         let wait_time = retry_after * 1000;
                         if let Some(ref req_log) = http_request_log {
                             let response_log = HttpResponseLog {
@@ -1867,6 +1875,7 @@ impl IndexManager {
                             Some(ErrorType::ClientError)
                         },
                         success: false,
+                        stop: long_wait,
                     };
                 }
                 Err(e) => {
@@ -1910,6 +1919,7 @@ impl IndexManager {
             latency_ms: total_latency_ms,
             error_type: last_error_type,
             success: false,
+            stop: false,
         }
     }
 
@@ -2588,12 +2598,13 @@ impl IndexManager {
     }
 
     /// Re-upload blobs reported missing by the server so stale local
-    /// `index.bin` entries self-heal without manual intervention.
-    async fn heal_missing_blobs(&self, current_blobs: &[String]) -> Result<()> {
+    /// `index.bin` entries self-heal without manual intervention. False when
+    /// some of them did not get there either.
+    pub(crate) async fn heal_missing_blobs(&self, index: &IndexData) -> Result<bool> {
         self.clear_checkpoint();
         let mut index_data = self.load_index();
 
-        match self.probe_missing(current_blobs).await {
+        match self.probe_missing(&Self::sorted_unique_blobs(index)).await {
             Ok(missing) if !missing.is_empty() => {
                 let missing_set: HashSet<String> = missing.into_iter().collect();
                 let before = index_data.entries.len();
@@ -2633,7 +2644,7 @@ impl IndexManager {
                 reindex.message
             ));
         }
-        Ok(())
+        Ok(reindex.status != "partial")
     }
 
     /// Search code context with default options
@@ -2663,7 +2674,20 @@ impl IndexManager {
         }
 
         let index_data = self.load_index();
-        let (text, _) = self.search_with_index(query, &index_data, options).await?;
+        let (text, incomplete) = self.search_with_index(query, &index_data, options).await?;
+        if !incomplete {
+            return Ok(text);
+        }
+        if let Err(e) = self.heal_missing_blobs(&index_data).await {
+            warn!(
+                "Automatic self-heal failed ({}); returning server response",
+                e
+            );
+            return Ok(text);
+        }
+        let (text, _) = self
+            .search_with_index(query, &self.load_index(), options)
+            .await?;
         Ok(text)
     }
 }

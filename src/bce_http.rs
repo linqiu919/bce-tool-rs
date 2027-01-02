@@ -7,11 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use reqwest::{RequestBuilder, Response};
+use anyhow::{anyhow, bail};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use serde_json::{json, Value};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::utils::project_detector::repo_key;
+use crate::config::Config;
+use crate::utils::project_detector::{repo_key, workspace_report};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_HEADER: &str = "X-BCE-Client-Version";
@@ -89,12 +93,75 @@ fn gave_up_at() -> std::sync::MutexGuard<'static, Option<Instant>> {
 }
 
 /// A dropped or refused connection, or a proxy without its backend. Timeouts
-/// are not: the server is there, only slow.
+/// are not: the server is there, only slow. Nor is a 502 in JSON, by which the
+/// server itself says that a model it asked has failed.
 fn is_interruption(result: &reqwest::Result<Response>) -> bool {
     match result {
-        Ok(response) => matches!(response.status().as_u16(), 502 | 503 | 521 | 523),
+        Ok(response) => match response.status().as_u16() {
+            502 => !response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/json")),
+            status => matches!(status, 503 | 521 | 523),
+        },
         Err(e) => !e.is_timeout() && (e.is_connect() || e.is_request()),
     }
+}
+
+/// What a server says that does not know a request.
+pub const TOO_OLD: &str =
+    "this BCE server does not support this yet; ask its administrator to upgrade it";
+
+/// Sends a request about the project in root and returns the answer. Only what
+/// changes nothing may be retried: the first attempt may have worked.
+pub async fn post_project(
+    config: &Config,
+    path: &str,
+    root: Option<&Path>,
+    mut body: Value,
+    retry: bool,
+) -> anyhow::Result<Value> {
+    if let Some(root) = root {
+        let report = workspace_report(root);
+        body["project_name"] = json!(report.project_name.unwrap_or_default());
+        if let Some(git) = report.git {
+            body["git"] = serde_json::to_value(git)?;
+        }
+    }
+    let request = Client::new()
+        .post(format!("{}{}", config.base_url, path))
+        .timeout(Duration::from_secs(30))
+        .header("x-request-session-id", session_id())
+        .bearer_auth(&config.token)
+        .json(&body);
+    let request = with_repo(request, root);
+    let response = if retry {
+        send_retrying(request).await?
+    } else {
+        send(request).await?
+    };
+    let status = response.status();
+    // Older servers answer unknown paths with their console page.
+    let answer = serde_json::from_str::<Value>(&response.text().await?).unwrap_or_default();
+    if status.is_success() {
+        return Ok(answer);
+    }
+    match answer["error"].as_str() {
+        Some(error) if !error.is_empty() => bail!("{}", error),
+        _ if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED => {
+            bail!(TOO_OLD)
+        }
+        _ => bail!("unexpected answer from the BCE server: HTTP {}", status),
+    }
+}
+
+/// The text an answer of the server has under this name.
+pub fn text_of(answer: &Value, name: &str) -> anyhow::Result<String> {
+    answer[name]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!(TOO_OLD))
 }
 
 /// How to get the newer version, once per process.

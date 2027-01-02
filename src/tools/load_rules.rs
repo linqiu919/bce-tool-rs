@@ -2,18 +2,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 use tracing::{debug, error, info};
 
 use crate::bce_http;
 use crate::config::Config;
 use crate::tools::search_context::ToolResult;
-use crate::utils::project_detector::workspace_report;
 
 /// Tool definition for MCP
 pub struct LoadRulesToolDef {
@@ -24,16 +24,11 @@ pub struct LoadRulesToolDef {
 /// Static tool definition
 pub static LOAD_RULES_TOOL: LoadRulesToolDef = LoadRulesToolDef {
     name: "load_rules",
-    description: r#"Loads the development rules that apply to what you are about to do: rules of the user's company, team, project and their own, kept in the BCE console.
+    description: r#"Loads the development rules and project memories that go with what you are about to do. Rules come from the user, their team, their company and the project; memories say what the code does not show, such as why something is built that way.
 
-## When to Use
-- Before you write or change code, with the task in the user's words and the files you expect to touch
-- Before you change a kind of file you have not touched in this session yet, such as a migration or an API definition
-- When another tool lists a rule by its ID only, or the user names a rule or a checklist: pass its ID in ids
+Call it before you change code, with the task and the files you will change. Call it again before other kinds of files, after the conversation was compacted and in a subagent. What came along with search_context is enough to read code, not to change it.
 
-search_context already brings the rules for its question along, so there is no need to call this tool right after it for the same task.
-
-Rules marked [must] have to be followed. If one of them conflicts with what the user asks for, tell the user instead of ignoring it."#,
+Follow rules marked [must]; if one conflicts with what the user asks for, tell the user. Memories are for reference: where one disagrees with the code, trust the code."#,
 };
 
 impl LoadRulesToolDef {
@@ -43,7 +38,7 @@ impl LoadRulesToolDef {
             "properties": {
                 "project_root_path": {
                     "type": "string",
-                    "description": "Absolute path to the project root directory. Use forward slashes (/) as separators."
+                    "description": "Absolute path of the project root, with forward slashes (/)."
                 },
                 "task": {
                     "type": "string",
@@ -52,12 +47,16 @@ impl LoadRulesToolDef {
                 "files": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Files you expect to create or change, relative to the project root."
+                    "description": "Files you will create or change, relative to the project root."
                 },
                 "ids": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "IDs of rules to read in full, such as rule_1a2b3c."
+                    "description": "Rules and memories to read in full, such as rule_1a2b3c or mem_1a2b3c."
+                },
+                "all": {
+                    "type": "boolean",
+                    "description": "List the titles and IDs of all rules and memories instead, to find one to change or remove."
                 }
             },
             "required": ["project_root_path"]
@@ -78,6 +77,8 @@ pub struct LoadRulesArgs {
     pub files: Vec<String>,
     #[serde(default)]
     pub ids: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
 }
 
 /// Load rules tool
@@ -85,20 +86,13 @@ pub struct LoadRulesTool {
     config: Arc<Config>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct LoadResponse {
-    rules: Option<String>,
-    #[serde(default)]
-    error: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct FeaturesResponse {
     features: Vec<String>,
 }
 
-const TOO_OLD: &str =
-    "this BCE server does not have development rules yet; ask its administrator to upgrade it";
+/// Goes with the rules, as that is when an agent has their IDs at hand.
+const KEEP_THEM_RIGHT: &str = "\n\nIf the user wants one of these rules changed, adds an exception or no longer wants it, call save_rule with its ID.";
 
 impl LoadRulesTool {
     pub fn new(config: Arc<Config>) -> Self {
@@ -124,15 +118,22 @@ impl LoadRulesTool {
                 text: format!("Error: Project path is not a directory: {}", root.display()),
             };
         }
-        let task = args.task.unwrap_or_default();
-        match self
-            .load(Some(&root), None, &task, &args.files, &args.ids)
-            .await
-        {
+        let mut query = json!({
+            "task": args.task.unwrap_or_default().trim(),
+            "files": args.files,
+            "ids": args.ids,
+        });
+        if args.all {
+            query["all"] = json!(true);
+        }
+        match self.ask(Some(&root), query).await {
             Ok(text) if text.is_empty() => ToolResult {
-                text: "No development rules apply here.".to_string(),
+                text: "No rules or memories go with this.".to_string(),
             },
-            Ok(text) => ToolResult { text },
+            Ok(text) if args.all || !text.contains("<development_rules") => ToolResult { text },
+            Ok(text) => ToolResult {
+                text: format!("{}{}", text, KEEP_THEM_RIGHT),
+            },
             Err(e) => {
                 error!("Loading development rules failed: {}", e);
                 ToolResult {
@@ -142,7 +143,7 @@ impl LoadRulesTool {
         }
     }
 
-    /// The rules for a task in a workspace or a cloud project, empty when there
+    /// The rules and memories for a task in a workspace or a cloud project, empty when there
     /// are none.
     pub async fn load(
         &self,
@@ -152,46 +153,46 @@ impl LoadRulesTool {
         files: &[String],
         ids: &[String],
     ) -> Result<String> {
-        info!("Loading development rules");
-        let mut body = json!({ "task": task.trim(), "files": files, "ids": ids });
+        let mut query = json!({ "task": task.trim(), "files": files, "ids": ids });
         let root = match project_id {
             Some(id) => {
-                body["project_id"] = json!(id);
+                query["project_id"] = json!(id);
                 None
             }
             None => project_root,
         };
-        if let Some(root) = root {
-            let report = workspace_report(root);
-            body["project_name"] = json!(report.project_name.unwrap_or_default());
-            if let Some(git) = report.git {
-                body["git"] = serde_json::to_value(git)?;
-            }
-        }
-        let request = Client::new()
-            .post(format!("{}/rules/load", self.config.base_url))
-            .timeout(Duration::from_secs(20))
-            .header("x-request-session-id", bce_http::session_id())
-            .bearer_auth(&self.config.token)
-            .json(&body);
-        let response = bce_http::send_retrying(bce_http::with_repo(request, root)).await?;
-        let status = response.status();
-        outcome(status, &response.text().await?)
+        self.ask(root, query).await
+    }
+
+    async fn ask(&self, root: Option<&Path>, query: Value) -> Result<String> {
+        info!("Loading development rules");
+        let answer = bce_http::post_project(&self.config, "/rules/load", root, query, true).await?;
+        bce_http::text_of(&answer, "rules")
     }
 }
+
+/// How long a server that did not say what it supports is not asked again.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 /// Whether the server has a feature. Asked once per process; a server that
 /// cannot be reached right now is given the benefit of the doubt.
 pub async fn server_has(config: &Config, feature: &str) -> bool {
     static ANSWER: OnceLock<Vec<String>> = OnceLock::new();
+    static ASKED_IN_VAIN: Mutex<Option<Instant>> = Mutex::const_new(None);
     if ANSWER.get().is_none() {
-        match ask_features(config).await {
-            Ok((status, body)) => {
-                if let Some(features) = features_in(status, &body) {
-                    let _ = ANSWER.set(features);
+        // Held while asking, so that several who want to know ask only once.
+        let mut in_vain = ASKED_IN_VAIN.lock().await;
+        let lately = in_vain.is_some_and(|at| at.elapsed() < ASK_AGAIN_AFTER);
+        if ANSWER.get().is_none() && !lately {
+            match ask_features(config).await {
+                Ok((status, body)) => {
+                    if let Some(features) = features_in(status, &body) {
+                        let _ = ANSWER.set(features);
+                    }
                 }
+                Err(e) => debug!("could not ask the server for its features: {}", e),
             }
-            Err(e) => debug!("could not ask the server for its features: {}", e),
+            *in_vain = Some(Instant::now());
         }
     }
     ANSWER
@@ -217,21 +218,4 @@ fn features_in(status: StatusCode, body: &str) -> Option<Vec<String>> {
     }
     let missing = status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED;
     missing.then(Vec::new)
-}
-
-fn outcome(status: StatusCode, body: &str) -> Result<String> {
-    match serde_json::from_str::<LoadResponse>(body) {
-        Ok(parsed) if status.is_success() => parsed.rules.ok_or_else(|| anyhow!(TOO_OLD)),
-        Ok(parsed) if !parsed.error.is_empty() => Err(anyhow!(parsed.error)),
-        _ if status.is_success()
-            || status == StatusCode::NOT_FOUND
-            || status == StatusCode::METHOD_NOT_ALLOWED =>
-        {
-            Err(anyhow!(TOO_OLD))
-        }
-        _ => Err(anyhow!(
-            "unexpected answer from the BCE server: HTTP {}",
-            status
-        )),
-    }
 }

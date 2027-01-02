@@ -6,6 +6,7 @@ use bce_tool::enhancer::prompt_enhancer::{get_enhancer_endpoint, PromptEnhancer}
 use bce_tool::index::{IndexManager, SearchOptions};
 use bce_tool::mcp::{McpServer, TransportMode};
 use bce_tool::service::get_third_party_config;
+use bce_tool::tools::import_memory::import_in_terminal;
 use bce_tool::tools::organize_memory::organize_in_terminal;
 use bce_tool::tools::{DeleteBranchIndexTool, LoadRulesTool};
 use clap::{Parser, ValueEnum};
@@ -113,14 +114,19 @@ struct Args {
     #[arg(long, requires = "delete_branch")]
     project_name: Option<String>,
 
-    /// Print the development rules for the current directory and a task to
-    /// stdout, then exit. Without a task: the rules that always apply
+    /// Print the development rules and project memories for the current
+    /// directory and a task to stdout, then exit. Without a task: the rules
+    /// that always apply
     #[arg(long, value_name = "TASK", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["search", "index_only", "enhance_prompt", "delete_branch"])]
     load_rules: Option<String>,
 
     /// File the task is about, relative to the project, for --load-rules (repeatable)
     #[arg(long = "file", requires = "load_rules")]
     files: Vec<String>,
+
+    /// ID of a rule or memory to print in full, for --load-rules (repeatable)
+    #[arg(long = "rule-id", requires = "load_rules")]
+    rule_ids: Vec<String>,
 
     /// Have a model look through your memories about the current project and
     /// decide about its suggestions in the terminal, then exit
@@ -130,6 +136,11 @@ struct Args {
     /// The memories of the project's team instead of your own, for --organize-memory
     #[arg(long, default_value = "false", requires = "organize_memory")]
     team: bool,
+
+    /// Take over what Claude Code has noted about the current project on this
+    /// computer. Shows the notes and asks first, then exits
+    #[arg(long, default_value = "false", conflicts_with_all = ["search", "index_only", "enhance_prompt", "delete_branch", "load_rules", "organize_memory"])]
+    import_memory: bool,
 
     /// Enhance a prompt and output the result to stdout, then exit
     #[arg(long)]
@@ -273,7 +284,7 @@ async fn main() -> Result<()> {
                 args.project_id.as_deref(),
                 task,
                 &args.files,
-                &[],
+                &args.rule_ids,
             )
             .await?;
         if !rules.is_empty() {
@@ -285,6 +296,11 @@ async fn main() -> Result<()> {
     // Organize-memory mode: ask the person at the terminal about each suggestion
     if args.organize_memory {
         return organize_in_terminal(config, env::current_dir()?, args.team).await;
+    }
+
+    // Import-memory mode: ask the person at the terminal which notes to take over
+    if args.import_memory {
+        return import_in_terminal(config, env::current_dir()?).await;
     }
 
     // Index-only mode: index current directory and exit

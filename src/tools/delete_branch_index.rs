@@ -24,15 +24,9 @@ pub struct DeleteBranchIndexToolDef {
 /// Static tool definition
 pub static DELETE_BRANCH_INDEX_TOOL: DeleteBranchIndexToolDef = DeleteBranchIndexToolDef {
     name: "delete_branch_index",
-    description: r#"Deletes the BCE index of ONE finished branch of a project, so it no longer takes up the user's storage. Only the index on the BCE server goes: local files, Git branches and worktrees are not touched, and other branches of the project keep their index.
+    description: r#"Deletes the BCE index of ONE finished branch to free the user's storage. Local files, Git branches, worktrees and the index of other branches are not touched.
 
-## When to Use
-- The user asks to clean up, remove or delete a branch's index / branch project in BCE
-- The user asked you to clean up after a merged or abandoned branch
-
-Do NOT call it on your own initiative, and never for a branch someone may still be working on: its next search would upload everything again.
-
-Protected branches (main, master, develop, dev, test, staging, prod, release and similar), the repository's default branch, the branch checked out in project_root_path, a project's only branch and any project the user protected in the console are refused. Do not work around a refusal; tell the user what it says."#,
+Only when the user asks for it, and never for a branch still in use: its next search would upload everything again. Long-lived branches such as main, dev, test and release, the default and the checked-out branch, a project's only branch and protected projects are refused. Do not work around a refusal; tell the user what it says."#,
 };
 
 impl DeleteBranchIndexToolDef {
@@ -42,15 +36,15 @@ impl DeleteBranchIndexToolDef {
             "properties": {
                 "project_root_path": {
                     "type": "string",
-                    "description": "Absolute path to a checkout of the project that stays, usually the main one. Use forward slashes (/) as separators."
+                    "description": "Absolute path of a checkout that stays, usually the main one."
                 },
                 "name": {
                     "type": "string",
-                    "description": "Project name as listed in the BCE console: normally the repository's folder name, also for branches used in a git worktree."
+                    "description": "Project name in the BCE console: normally the repository's folder name, also for a git worktree."
                 },
                 "branch": {
                     "type": "string",
-                    "description": "Exact name of the branch whose index to delete, such as feat/login."
+                    "description": "Exact name of the branch, such as feat/login."
                 }
             },
             "required": ["project_root_path", "name", "branch"]
@@ -138,7 +132,8 @@ impl DeleteBranchIndexTool {
             .post(format!("{}/branches/delete", self.config.base_url))
             .bearer_auth(&self.config.token)
             .json(&json!({ "name": name, "branch": branch }));
-        let response = bce_http::send_retrying(request).await?;
+        // Not retried: a second attempt would not find what the first deleted.
+        let response = bce_http::send(request).await?;
         let status = response.status();
         let body = response.text().await?;
         outcome(status, &body, name, branch)

@@ -85,6 +85,9 @@ pub fn is_inside_git_repo(path: &Path) -> bool {
 pub struct GitWorkspace {
     /// Root of this checkout: the directory holding `.git`.
     pub root: PathBuf,
+    /// Root of the main checkout: for a linked worktree the one it belongs to,
+    /// otherwise the same as root.
+    pub main_root: PathBuf,
     /// Folder name of the repository this checkout belongs to. For a linked
     /// worktree that is the main repository (`.git/worktrees/<x>` points
     /// back to it); otherwise the checkout itself.
@@ -137,6 +140,7 @@ pub fn detect_git_workspace(path: &Path) -> Option<GitWorkspace> {
     }
     Some(GitWorkspace {
         root: root.to_path_buf(),
+        main_root: repo_root,
         repo_name,
         branch,
         worktree,

@@ -13,7 +13,10 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::tools::memory::MemoryTools;
 
-const POLL: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_secs(5);
+
+/// How many times in a row asking may fail while the model is at work.
+const MAX_FAILURES: u32 = 5;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -44,6 +47,10 @@ struct Memory {
     title: String,
     body: String,
     reason: String,
+    must: bool,
+    trigger: String,
+    paths: Vec<String>,
+    topics: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,7 +75,7 @@ pub async fn organize_in_terminal(config: Arc<Config>, root: PathBuf, team: bool
     }
     let tools = MemoryTools::new(config);
     let ask = |action: &str, ids: Value, keep: &str| {
-        let mut body = json!({ "action": action, "team": team, "via": "cli" });
+        let mut body = json!({ "action": action, "team": team });
         if !ids.is_null() {
             body["ids"] = ids;
         }
@@ -81,7 +88,7 @@ pub async fn organize_in_terminal(config: Arc<Config>, root: PathBuf, team: bool
         let answer = tools
             .post("organize", &root, ask("list", Value::Null, ""), true)
             .await?;
-        Ok::<Found, anyhow::Error>(serde_json::from_str(&answer)?)
+        Ok::<Found, anyhow::Error>(serde_json::from_value(answer)?)
     };
 
     let mut found = list().await?;
@@ -93,9 +100,14 @@ pub async fn organize_in_terminal(config: Arc<Config>, root: PathBuf, team: bool
     }
     if found.status == "running" {
         println!("Looking through the memories...");
+        let mut failures = 0;
         while found.status == "running" {
             tokio::time::sleep(POLL).await;
-            found = list().await?;
+            match list().await {
+                Ok(now) => (found, failures) = (now, 0),
+                Err(e) if failures == MAX_FAILURES => return Err(e),
+                Err(_) => failures += 1,
+            }
         }
     }
     if found.status == "failed" {
@@ -154,8 +166,15 @@ pub async fn organize_in_terminal(config: Arc<Config>, root: PathBuf, team: bool
                 ask(action, json!([suggestion.id]), keep),
                 false,
             )
-            .await?;
-        let decided: Decided = serde_json::from_str(&answer)?;
+            .await
+            .and_then(|answer| Ok(serde_json::from_value::<Decided>(answer)?));
+        let decided = match answer {
+            Ok(decided) => decided,
+            Err(e) => {
+                println!("Not done: {}", plain(&e.to_string()));
+                continue;
+            }
+        };
         if let Some(failed) = decided.failed.first() {
             println!("Not done: {}", plain(&failed.error));
         } else if action == "apply" {
@@ -173,7 +192,7 @@ pub async fn organize_in_terminal(config: Arc<Config>, root: PathBuf, team: bool
     Ok(())
 }
 
-fn read_answer(question: &str) -> Result<String> {
+pub(crate) fn read_answer(question: &str) -> Result<String> {
     print!("{}", question);
     stdout().flush()?;
     let mut line = String::new();
@@ -208,6 +227,16 @@ fn show(suggestion: &Suggestion) {
     for memory in suggestion.after.iter().chain(&suggestion.rule) {
         print_memory("=>", memory);
     }
+    if let Some(rule) = &suggestion.rule {
+        let when = match rule.trigger.as_str() {
+            "files" => format!("for files matching {}", rule.paths.join(", ")),
+            "topic" => format!("for tasks about {}", rule.topics.join(", ")),
+            "manual" => "only when named".to_string(),
+            _ => "for every task".to_string(),
+        };
+        let strength = if rule.must { "Required" } else { "Recommended" };
+        println!("     {}, {}", strength, plain(&when));
+    }
 }
 
 fn print_memory(mark: &str, memory: &Memory) {
@@ -226,7 +255,7 @@ fn print_memory(mark: &str, memory: &Memory) {
 }
 
 /// Leaves out what could control the terminal or hide text.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .filter(|c| {
